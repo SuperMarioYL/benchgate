@@ -96,6 +96,61 @@
           "gate_exit_code": 1,
           "gate_error": "gate cannot remove credentials it cannot rewrite: credential OPENROUTER_AUTH injected by env_file; remove the mount or inline the key, then re-run"
         }
+      },
+      {
+        "name": "combined --json --output report file",
+        "fixture": "benchgate.example.yaml in a clean temp directory",
+        "commands": [
+          "benchgate audit --offline --json --output report.json benchgate.example.yaml"
+        ],
+        "observed": {
+          "exit_code": 1,
+          "stderr": "report written to report.json",
+          "report_file_equals_stdout_json": true,
+          "findings": 2
+        }
+      },
+      {
+        "name": "crash backup recovery on gate rerun",
+        "fixture": "config.yaml patched with benchgate-mock-key and stale http://127.0.0.1:39123/api/v1; config.yaml.benchgate.bak holding the original real-shaped key and https://openrouter.ai/api/v1",
+        "commands": [
+          "benchgate gate config.yaml -- sh -c 'cat config.yaml > snapshot.yaml; curl -s \"$BENCHGATE_MOCK_URL/models\" > models.json'"
+        ],
+        "observed": {
+          "exit_code": 0,
+          "backup_removed_after_successful_restore": true,
+          "restored_config_equals_backup_original": true,
+          "stale_mock_port_in_snapshot": false,
+          "snapshot_mock_url": "http://127.0.0.1:57228/api/v1",
+          "mock_models_reached": true
+        }
+      },
+      {
+        "name": "restore failure keeps backup and exits non-zero",
+        "fixture": "dirty task.toml gated with an eval that replaces the config path with a directory",
+        "commands": [
+          "benchgate gate task.toml -- sh -c 'rm -f \"$1\" && mkdir \"$1\"' sh task.toml"
+        ],
+        "observed": {
+          "exit_code": 1,
+          "error": "restore original config task.toml failed; backup kept at task.toml.benchgate.bak: config path task.toml is a directory",
+          "success_message_printed": false,
+          "backup_exists": true,
+          "backup_matches_original": true
+        }
+      },
+      {
+        "name": "repeated SIGINT restores config and exits non-zero",
+        "fixture": "dirty task.toml with an eval trapping SIGINT and ignoring SIGTERM; two SIGINTs 1.1s apart",
+        "commands": [
+          "benchgate gate task.toml -- sh -c 'trap \"echo got >> marker\" INT; trap \"\" TERM; touch started; while :; do sleep 0.1; done' sh"
+        ],
+        "observed": {
+          "first_signal_forwarded_to_eval": true,
+          "exit_code": 1,
+          "config_restored": true,
+          "backup_removed": true
+        }
       }
     ]
   },

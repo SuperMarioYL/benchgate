@@ -8,6 +8,7 @@
 #   benchgate audit benchgate.example.yaml      # exposure ledger, exit 1
 #   benchgate audit examples/clean.yaml         # cleaned variant, exit 0
 #   benchgate audit --json benchgate.example.yaml > report.json
+#   benchgate audit --json --output report.json benchgate.example.yaml
 #   benchgate gate benchgate.example.yaml -- <eval command>
 #
 # CI wiring: run the audit as its own step — any finding exits 1 and fails

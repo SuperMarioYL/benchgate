@@ -120,11 +120,11 @@ asciinema play docs/demo/benchgate-audit.cast
 
 ```text
 $ benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d "{\"model\":\"deepseek-v4.1-flash\"}"'
-gate: mock gateway at http://127.0.0.1:64399/api/v1
+gate: mock gateway at http://127.0.0.1:57547/api/v1
   MODELSCOPE_SDK_TOKEN         credential_value -> mock key  (value_shape; ms-…(len=39) sha256:0b08e5ab4b6dcd18)
-  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
+  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:57547/api/v1  (references gateway host openrouter.ai)
   OPENROUTER_API_KEY           credential_value -> mock key  (value_shape; sk-or-v1-…(len=70) sha256:e7cceab978af41d5)
-  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
+  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:57547/api/v1  (references gateway host openrouter.ai)
 gate: re-verified — no real credential shapes and no real gateway endpoints remain in the patched config
 {"choices":[{"finish_reason":"stop","index":0,"message":{"content":"[benchgate-mock] This response came from the local mock gateway; no real provider was called.","role":"assistant"}}],"id":"chatcmpl-benchgate-mock","model":"deepseek-v4.1-flash","object":"chat.completion","usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0}}
 gate: eval exited with code 0; mock gateway served 1 request(s) during the eval
@@ -157,7 +157,7 @@ benchgate (Go 单二进制)
 | 凭据命名规则（`*_KEY`/`*_TOKEN`/`*SECRET` 等）与挂载文件（`.env`、`id_rsa`、`*.pem` 等）检测 | 已实现 |
 | network 策略可达性判定（public / allowlist / no-network；allowlist 下无法归属网关的凭据按可达处理，fail closed） | 已实现 |
 | 网关 endpoint 无鉴权连通性探测（`GET /models`，不带凭据） | 已实现 |
-| 脱敏账本：终端 / `--json` / `--output report.md` | 已实现 |
+| 脱敏账本：终端 / `--json` / `--output report.md`（`--output` 可与 `--json` 组合，文件写入独立于 stdout 格式） | 已实现 |
 | CI exit code 门禁 | 已实现 |
 | mock 网关（models / chat/completions / completions / key）+ 配置改写 + 复验 + 还原 | 已实现 |
 | `docker exec` 进入运行中的容器取证 | 未实现——审计是配置级的，见下 |
@@ -209,7 +209,7 @@ BenchGate 审计的是环境而不是模型，缓解靠替换而不是检测；�
 ```text
 benchgate audit <task.toml|config.yaml|docker-compose.yaml>
   --json          报告以 JSON 输出到 stdout
-  --output FILE   报告写入文件（.md 渲染 Markdown，其余 JSON），仍打印终端账本
+  --output FILE   报告写入文件（.md 渲染 Markdown，其余 JSON）；可与 --json 同时使用
   --offline       跳过对网关 endpoint 的在线探测（离线审计主机）
 
 benchgate gate <config> -- <评测命令>
@@ -218,9 +218,11 @@ benchgate gate <config> -- <评测命令>
   --container-reachable     绑定全接口，并把 base URL 写成容器可达的 host-gateway 地址
 ```
 
+`--output` 与 `--json` 正交：同时给出时先写报告文件（写入失败即报错退出），stdout 再打印同一份 JSON；只给 `--output` 时 stdout 仍是终端账本，写入路径回显在 stderr。
+
 exit code：`0` 无发现；`1` 有发现或运行出错。门禁判定刻意保持二元——单条发现的 `reachable` 细节放在报告里供人判断，exit code 不做策略化解释，避免门禁随政策漂移。
 
-`gate` 的恢复是崩溃安全的：评测启动前原始配置另存 `*.benchgate.bak`，正常结束、SIGINT/SIGTERM 与评测自身退出码透传之外，即使 gate 进程被 SIGKILL，原始配置也在磁盘上。
+`gate` 的恢复是崩溃安全的：评测启动前原始配置另存 `*.benchgate.bak`，且已有备份绝不覆盖——上次运行若被 SIGKILL 留下备份，下次会先把它当作权威原件恢复。正常结束、SIGINT/SIGTERM 与评测自身退出码都会透传；重复的 SIGINT/SIGTERM（或首信号后短暂宽限期结束）会强停评测、恢复配置并以非 0 退出。恢复通过同目录临时文件原子替换并回读校验，只在校验通过后删除备份；恢复失败时 gate 报错指明备份路径、保留备份并非 0 退出，不会打印“已恢复”。
 
 ## 路线图
 

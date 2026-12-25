@@ -120,11 +120,11 @@ Final stretch of the recording (with the mock injected, the eval process calling
 
 ```text
 $ benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d "{\"model\":\"deepseek-v4.1-flash\"}"'
-gate: mock gateway at http://127.0.0.1:64399/api/v1
+gate: mock gateway at http://127.0.0.1:57547/api/v1
   MODELSCOPE_SDK_TOKEN         credential_value -> mock key  (value_shape; ms-…(len=39) sha256:0b08e5ab4b6dcd18)
-  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
+  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:57547/api/v1  (references gateway host openrouter.ai)
   OPENROUTER_API_KEY           credential_value -> mock key  (value_shape; sk-or-v1-…(len=70) sha256:e7cceab978af41d5)
-  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
+  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:57547/api/v1  (references gateway host openrouter.ai)
 gate: re-verified — no real credential shapes and no real gateway endpoints remain in the patched config
 {"choices":[{"finish_reason":"stop","index":0,"message":{"content":"[benchgate-mock] This response came from the local mock gateway; no real provider was called.","role":"assistant"}}],"id":"chatcmpl-benchgate-mock","model":"deepseek-v4.1-flash","object":"chat.completion","usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0}}
 gate: eval exited with code 0; mock gateway served 1 request(s) during the eval
@@ -157,7 +157,7 @@ Every ledger entry carries metadata only: variable name, prefix class, length, a
 | Name-based detection (`*_KEY`/`*_TOKEN`/`*SECRET` …) and mounted files (`.env`, `id_rsa`, `*.pem` …) | Implemented |
 | Reachability by network policy (public / allowlist / no-network; unattributable keys under allowlist fail closed as reachable) | Implemented |
 | Unauthenticated gateway endpoint liveness probe (`GET /models`, no credentials) | Implemented |
-| Redacted ledger: terminal / `--json` / `--output report.md` | Implemented |
+| Redacted ledger: terminal / `--json` / `--output report.md` (`--output` composes with `--json`; the file write is independent of stdout format) | Implemented |
 | CI exit-code gate | Implemented |
 | Mock gateway (models / chat/completions / completions / key) + rewrite + re-verify + restore | Implemented |
 | `docker exec` forensics inside a running container | Not implemented — the audit is config-level, see below |
@@ -210,7 +210,7 @@ Parsing is tolerant: unmodeled tables and fields (`[task]`, `[metadata]`, `[veri
 benchgate audit <task.toml|config.yaml|docker-compose.yaml>
   --json          print the report as JSON to stdout
   --output FILE   write the report to a file (.md renders Markdown, anything else JSON);
-                  the terminal ledger is still printed
+                  composes with --json; the write is independent of stdout
   --offline       skip the live gateway endpoint probe (air-gapped audit hosts)
 
 benchgate gate <config> -- <eval command>
@@ -219,9 +219,11 @@ benchgate gate <config> -- <eval command>
   --container-reachable     bind all interfaces and write a base URL containers can reach
 ```
 
+`--output` and `--json` compose: with both, the report file is written first (an unwritable path fails the run) and the same JSON is printed to stdout; with `--output` alone stdout is still the terminal ledger and the written path is echoed on stderr.
+
 Exit codes: `0` no findings; `1` findings or an error. The gate verdict is deliberately binary — per-finding `reachable` details live in the report for humans, while the exit code avoids policy-dependent interpretation so the gate can't drift.
 
-Restore in `gate` is crash-safe: the original config is backed up as `*.benchgate.bak` before the eval starts. Beyond normal completion, SIGINT/SIGTERM forwarding and passing through the eval's own exit code, even a SIGKILLed gate process leaves the original config on disk.
+Restore in `gate` is crash-safe: the original config is backed up as `*.benchgate.bak` before the eval starts, and an existing backup is never overwritten — if an earlier run was SIGKILLed, the next run restores from that backup as the authoritative original first. Normal completion, SIGINT/SIGTERM forwarding and the eval's own exit code pass through; a repeated SIGINT/SIGTERM (or the short grace period after the first signal) force-stops the eval, restores the config and exits non-zero. Restore replaces the file atomically via a same-directory temp file and verifies the bytes on disk, deleting the backup only after verification; if restore fails, gate reports the backup path, keeps the backup and exits non-zero instead of claiming success.
 
 ## Roadmap
 

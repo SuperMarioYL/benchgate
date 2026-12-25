@@ -25,12 +25,28 @@ Compose and credential-surface hardening on top of v0.2.0.
 - Rewriting an already patched config is idempotent: the mock key is not treated as
   a fresh real credential, and a gateway-named base URL pointing at a previous
   loopback mock address is refreshed to the current mock URL.
+- `audit --json --output FILE` now writes the report file as well as printing JSON
+  to stdout; the write is independent of the stdout format, a write failure exits
+  non-zero naming the path, and `--output` alone still prints the terminal ledger
+  with the written path echoed on stderr.
+- An existing `<config>.benchgate.bak` left by an interrupted gate run is treated
+  as the authoritative original: gate restores from it first, never overwrites a
+  backup (new backups use `O_CREATE|O_EXCL`), refreshes a stale loopback mock base
+  URL, and removes the backup only after a verified restore.
+- A failed config restore is propagated on every post-backup path. The original is
+  written atomically through a same-directory temp file and verified on disk; the
+  backup is kept whenever restore fails, no success message is printed, and gate
+  exits non-zero even when the eval exited 0.
+- Repeated SIGINT/SIGTERM during an eval are handled: the first signal is forwarded
+  to the eval process group, and a second signal or the grace timeout force-stops
+  the eval, restores the config and exits non-zero.
 
 ### Added
 
 - Regression tests for brace-aware compose mounts, per-service env occurrences,
   masked inline and `env_file` fixtures across audit and gate, templated gateway
-  URLs and idempotent rewrites.
+  URLs, idempotent rewrites, combined `--json --output` reports, crash-backup
+  recovery, restore-failure propagation and repeated-signal handling.
 
 ### Changed
 

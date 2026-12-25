@@ -173,7 +173,7 @@ OPENROUTER_API_KEY = "sk-or-v1-0000...cafef00d"   # 探测用假 key，shape 与
 
 ### 步骤 2：本仓库加载器视角（audit 的输入面）
 
-用 `internal/config` 的公开加载器 `Load`（`internal/config/sandbox.go`：TOML 路径 `LoadTaskToml` L111-140，`normalizeNetworkMode` 未声明/未知值一律归一为 `public` L301-311，env 值原样透传不脱敏 L317-336）跑上述 task.toml，输出（2026-10-18 实测）：
+用 `internal/config` 的公开加载器 `Load`（`internal/config/sandbox.go`：TOML 路径 `LoadTaskToml`，`normalizeNetworkMode` 未声明/未知值一律归一为 `public`，env 值在 `normalizeEnv` 原样透传不脱敏；行号随版本变化，以函数名为准）跑上述 task.toml，输出（2026-10-18 实测）：
 
 ```text
 source=/tmp/benchgate_repro/task.toml kind=task_toml
@@ -216,7 +216,7 @@ task.toml [environment.env]
 
 ### 局限（如实记录）
 
-- 未运行真实 `harbor run` / `pier run` 起完整 trial（需要真实网关 key 与 agent 安装流程）；容器探测与上游代码路径为同构语义而非同一二进制。步骤 2 + 步骤 3 + 第 1 节源码引用合起来覆盖"配置→注入→可达"，m2 的 `benchgate audit` 将把此链路做成对真实 harbor 容器的 docker exec 探测。
+- 未运行真实 `harbor run` / `pier run` 起完整 trial（需要真实网关 key 与 agent 安装流程）；容器探测与上游代码路径为同构语义而非同一二进制。步骤 2 + 步骤 3 + 第 1 节源码引用合起来覆盖"配置→注入→可达"。实际交付的 `benchgate audit` 是配置级判定加无鉴权 `GET /models` 探测，并未实现 `docker exec` 进运行中容器（与 README「能力与边界」一致）；本文件保留 m1 阶段（2026-10-18）的复现观测，v0.3 复核时仅修正这一范围说明与行号引用。
 - 未实测 Harbor allowlist 模式的容器内行为；以 Pier 的测试断言（key 仍在 agent 进程 env）与 Harbor PR #3717 的动机描述佐证"隔离模式下 key 仍可花在网关"。
 - PSA 互动量（301 分/180 评论）为归档快照值；reddit 实时数据本环境不可达。
 
