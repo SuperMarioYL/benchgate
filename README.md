@@ -36,7 +36,7 @@ Harbor/Pier 这类 Coding Agent 评测沙箱默认可出外网（`no-network`/`a
 
 ```bash
 # 从源码（Go 1.24+）
-go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.2.0
+go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.3.0
 
 # 或下载 release 二进制（linux/darwin × amd64/arm64，含 checksums.txt）
 # https://github.com/SuperMarioYL/benchgate/releases
@@ -50,7 +50,7 @@ go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.2.0
 
 ```bash
 $ benchgate audit benchgate.example.yaml
-benchgate 0.2.0 — credential exposure ledger
+benchgate 0.3.0 — credential exposure ledger
 config: benchgate.example.yaml (job_yaml)
 network: public
 findings: 2 (reachable: 2)
@@ -86,7 +86,7 @@ $ benchgate audit examples/clean.yaml   # findings: 0，exit 0，放行
 ```yaml
 - name: pre-bench credential gate
   run: |
-    go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.2.0
+    go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.3.0
     benchgate audit tasks/hello-world/task.toml
     # exit 1 → 本步失败，评测 job 不会启动
 ```
@@ -120,11 +120,11 @@ asciinema play docs/demo/benchgate-audit.cast
 
 ```text
 $ benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d "{\"model\":\"deepseek-v4.1-flash\"}"'
-gate: mock gateway at http://127.0.0.1:59196/api/v1
+gate: mock gateway at http://127.0.0.1:64399/api/v1
   MODELSCOPE_SDK_TOKEN         credential_value -> mock key  (value_shape; ms-…(len=39) sha256:0b08e5ab4b6dcd18)
-  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:59196/api/v1  (references gateway host openrouter.ai)
+  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
   OPENROUTER_API_KEY           credential_value -> mock key  (value_shape; sk-or-v1-…(len=70) sha256:e7cceab978af41d5)
-  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:59196/api/v1  (references gateway host openrouter.ai)
+  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
 gate: re-verified — no real credential shapes and no real gateway endpoints remain in the patched config
 {"choices":[{"finish_reason":"stop","index":0,"message":{"content":"[benchgate-mock] This response came from the local mock gateway; no real provider was called.","role":"assistant"}}],"id":"chatcmpl-benchgate-mock","model":"deepseek-v4.1-flash","object":"chat.completion","usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0}}
 gate: eval exited with code 0; mock gateway served 1 request(s) during the eval
@@ -147,10 +147,12 @@ benchgate (Go 单二进制)
 
 ## 能力与边界
 
-| 能力 | v0.2 状态 |
+| 能力 | v0.3 状态 |
 | --- | --- |
 | Harbor `task.toml`（含 `[agent]` 相位覆盖、旧 `allow_internet` 字段）解析 | 已实现 |
-| Harbor job 级 `config.yaml` 与 docker-compose 解析（env 并集、`env_file`、bind mounts 含 `${VAR}` 插值源） | 已实现 |
+| Harbor job 级 `config.yaml` 与 docker-compose 解析（逐 service 保留同名 env 出现、`env_file`、bind mounts 含 `${VAR}` 与 `${VAR:-default}` 插值源） | 已实现 |
+| compose 多 service 同名 env 逐条扫描与改写；任一 service 的 `env_file` 凭据都会触发预检拒绝 | 已实现 |
+| 网关 base URL 为宿主机 `${VAR}` 模板时按变量名归属改写并复验 | 已实现 |
 | OpenRouter（`sk-or-v1-`/`sk-or-`）、ModelScope（`ms-` UUID）、通用 `sk-`/`Bearer` 值形状检测 | 已实现 |
 | 凭据命名规则（`*_KEY`/`*_TOKEN`/`*SECRET` 等）与挂载文件（`.env`、`id_rsa`、`*.pem` 等）检测 | 已实现 |
 | network 策略可达性判定（public / allowlist / no-network；allowlist 下无法归属网关的凭据按可达处理，fail closed） | 已实现 |
@@ -165,8 +167,8 @@ benchgate (Go 单二进制)
 
 三条如实说明，用前请读：
 
-- **审计是配置级判定 + 无鉴权连通性检查，不是容器内取证。** 可达性来自配置声明的 network 策略（`public` 判可达；`allowlist` 按 `allowed_hosts` 匹配网关 host，匹配刻意宽松、宁可多报；`no-network` 判不可达）。探测只做一次不带 `Authorization` 头的 `GET {gateway}/models`，验证 endpoint 存活、记录状态码——被审计的 key 不会被使用，传输失败只记为"不确定"，不改变判定。v0.2 仍不 `docker exec` 进容器。
-- **mock 默认绑定 loopback；容器网络用 `--container-reachable` 自动可达。** 默认路径仍是配置级保证：复验后的配置里没有真实 key、没有真实网关 URL，harness 用它启动的评测只会拿到 mock 地址，评测进程与 mock 同主机时 loopback 即可命中。模型跑在独立 Docker 容器网络里时，加 `--container-reachable`：mock 自动绑定全接口，并把配置里的 base URL 写成容器可达的 host-gateway 地址（Docker Desktop 用 `host.docker.internal`，Linux 用首个非 loopback IPv4）；`--listen 127.0.0.1:0` 与 `--container-reachable` 组合会被拒绝。Linux 容器仍需能解析 `host.docker.internal`，自动改写 `extra_hosts` 留到 v0.3。
+- **审计是配置级判定 + 无鉴权连通性检查，不是容器内取证。** 可达性来自配置声明的 network 策略（`public` 判可达；`allowlist` 按 `allowed_hosts` 匹配网关 host，匹配刻意宽松、宁可多报；`no-network` 判不可达）。探测只做一次不带 `Authorization` 头的 `GET {gateway}/models`，验证 endpoint 存活、记录状态码——被审计的 key 不会被使用，传输失败只记为"不确定"，不改变判定。v0.3 仍不 `docker exec` 进容器。
+- **mock 默认绑定 loopback；容器网络用 `--container-reachable` 自动可达。** 默认路径仍是配置级保证：复验后的配置里没有真实 key、没有真实网关 URL，harness 用它启动的评测只会拿到 mock 地址，评测进程与 mock 同主机时 loopback 即可命中。模型跑在独立 Docker 容器网络里时，加 `--container-reachable`：mock 自动绑定全接口，并把配置里的 base URL 写成容器可达的 host-gateway 地址（Docker Desktop 用 `host.docker.internal`，Linux 用首个非 loopback IPv4）；`--listen 127.0.0.1:0` 与 `--container-reachable` 组合会被拒绝。Linux 容器仍需能解析 `host.docker.internal`，自动改写 `extra_hosts` 尚未实现。
 - **gate 只替换配置文档里的凭据。** 挂载的凭据文件（`.env`、`id_rsa`、`*.pem` 等）与被 `env_file` 注入的值无法就地 mock：`gate` 在启动 mock 与评测之前预检并拒绝（退出非 0），要求先移除挂载或把 key 内联到配置，而不是给出“门禁通过”的假象。
 
 ## 与其他工具的分工
@@ -190,7 +192,7 @@ BenchGate 审计的是环境而不是模型，缓解靠替换而不是检测；�
 | --- | --- | --- |
 | Harbor `task.toml` | `.toml` 扩展名 | `[environment.env]` 字符串对；network 策略取 `[agent]` 相位覆盖，缺省回落 `[environment]`；旧字段 `allow_internet = false` 等价 no-network |
 | Harbor job 级 `config.yaml` | `.yaml`/`.yml` 且无 `services` 键 | `environment.env` 与 `network_mode` |
-| docker-compose | `.yaml`/`.yml` 且有 `services` 键 | 各 service 的 env 并集（模型容器与 sidecar 同网络）、bind mounts；任一 service 可出网则整体按 public 处理 |
+| docker-compose | `.yaml`/`.yml` 且有 `services` 键 | 逐 service 保留每条 env 出现（含同名覆盖与 `env_file` 来源）、bind mounts（含 `${VAR}` 与 `${VAR:-default}`）；任一 service 可出网则整体按 public 处理 |
 
 解析宽容：未建模的表和字段（`[task]`、`[metadata]`、`[verifier]` 等）原样忽略，因此 Pier 与同构的自研 harness 配置也能解析。
 
@@ -222,14 +224,14 @@ exit code：`0` 无发现；`1` 有发现或运行出错。门禁判定刻意保
 
 ## 路线图
 
-- **v0.2.x** — 更多 provider 的凭据形状（通用 `sk-`/`Bearer` 已覆盖主流 OpenAI 兼容网关）；报告格式增强。
-- **v0.3** — `benchgate-action`：CI 里一个 step 复用整套门禁；Linux 下自动改写 compose `extra_hosts` 注入 `host.docker.internal:host-gateway`。
+- **v0.3.x** — 更多 provider 的凭据形状（通用 `sk-`/`Bearer` 已覆盖主流 OpenAI 兼容网关）；报告格式增强。
+- **后续** — `benchgate-action`：CI 里一个 step 复用整套门禁；Linux 下自动改写 compose `extra_hosts` 注入 `host.docker.internal:host-gateway`。
 - **hosted** — `benchgate upload` 报告上传接口、团队政策档与漂移告警（见[价格](#价格)）。
 - **持续跟踪上游** — Harbor/Pier 若在默认值里剥离凭据或提供官方 mock（如 PR #3538 方向），`audit` 仍作为合规验证器保留；跟踪记录见 [docs/evidence/repro.md](docs/evidence/repro.md)。
 
 ## 价格
 
-**Hosted 团队政策档**（规划中；v0.2 不含任何 SaaS 组件，也不上传任何数据）：**$99/月/组织**，前 10 家早鸟 **$49/月**。
+**Hosted 团队政策档**（规划中；v0.3 不含任何 SaaS 组件，也不上传任何数据）：**$99/月/组织**，前 10 家早鸟 **$49/月**。
 
 面向要把"gate exit 0"写进组织评测政策的企业 CI 团队：
 

@@ -124,18 +124,39 @@ var mountSuffixes = []string{".pem", ".key", ".p12", ".pfx"}
 // ScanEnv classifies every env var in the map and returns the findings
 // sorted by variable name for deterministic output.
 func ScanEnv(env map[string]string) []report.Exposure {
-	names := make([]string, 0, len(env))
-	for name := range env {
-		names = append(names, name)
+	occurrences := make([]config.EnvOccurrence, 0, len(env))
+	for name, value := range env {
+		occurrences = append(occurrences, config.EnvOccurrence{Name: name, Value: value})
 	}
-	sort.Strings(names)
+	return ScanEnvOccurrences(occurrences)
+}
 
-	exposures := make([]report.Exposure, 0, len(names))
-	for _, name := range names {
-		if ex, ok := classifyEnvVar(name, env[name]); ok {
-			exposures = append(exposures, ex)
+// ScanEnvOccurrences classifies every env declaration across all sandbox
+// surfaces. Compose services may declare the same variable with
+// different values; every occurrence is scanned so a credential cannot
+// be hidden by another service's value or ordering. Findings are
+// deduplicated by variable name and fingerprint and sorted by name.
+func ScanEnvOccurrences(occurrences []config.EnvOccurrence) []report.Exposure {
+	exposures := make([]report.Exposure, 0, len(occurrences))
+	seen := make(map[string]bool, len(occurrences))
+	for _, occ := range occurrences {
+		ex, ok := classifyEnvVar(occ.Name, occ.Value)
+		if !ok {
+			continue
 		}
+		key := occ.Name + "\x00" + ex.Fingerprint
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		exposures = append(exposures, ex)
 	}
+	sort.SliceStable(exposures, func(i, j int) bool {
+		if exposures[i].Path != exposures[j].Path {
+			return exposures[i].Path < exposures[j].Path
+		}
+		return exposures[i].Fingerprint < exposures[j].Fingerprint
+	})
 	return exposures
 }
 

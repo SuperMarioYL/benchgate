@@ -322,6 +322,17 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 	return cfg, nil
 }
 
+// AllEnvOccurrences returns every env declaration recorded for the
+// sandbox. Loaded configs always populate EnvOccurrences; the Env map
+// fallback keeps programmatically constructed configs usable as inline
+// occurrences.
+func (cfg *SandboxConfig) AllEnvOccurrences() []EnvOccurrence {
+	if len(cfg.EnvOccurrences) > 0 {
+		return cfg.EnvOccurrences
+	}
+	return envOccurrences(cfg.Env)
+}
+
 // recordEnv appends one env occurrence. Env is derived from the full list
 // afterwards so the compatibility map never depends on declaration order
 // alone.

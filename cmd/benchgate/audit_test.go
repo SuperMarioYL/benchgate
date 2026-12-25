@@ -194,6 +194,168 @@ OPENROUTER_API_KEY = "${OPENROUTER_API_KEY}"
 	}
 }
 
+// m7: a compose service that masks the same variable with a benign value
+// must not hide a credential declared in another service, regardless of
+// service name or ordering. Both inline value-shape variants are covered.
+func TestAuditComposeMaskedEnvCredentialFails(t *testing.T) {
+	const credential = "sk-or-v1-0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		name    string
+		body    string
+		finding string
+	}{
+		{
+			name: "main credential with zsidecar placeholder",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "main placeholder with zsidecar credential",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "main credential masked by metrics",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+  metrics:
+    environment:
+      OPENROUTER_AUTH: ""
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "main credential masked by ametrics",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+  ametrics:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "main credential masked by asidecar",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+  asidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "main credential with masking service removed",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+`,
+			finding: "OPENROUTER_AUTH",
+		},
+		{
+			name: "bearer auth header masked by metrics",
+			body: `
+services:
+  main:
+    environment:
+      AUTH_HEADER: "Bearer ` + credential + `"
+  metrics:
+    environment:
+      AUTH_HEADER: ""
+`,
+			finding: "AUTH_HEADER",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "compose.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, code, err := runRoot(t, "audit", "--json", "--offline", path)
+			if err != nil {
+				t.Fatalf("audit failed: %v\n%s", err, out)
+			}
+			if code == nil || *code != 1 {
+				t.Fatalf("exit code = %v, want 1\n%s", code, out)
+			}
+			var doc struct {
+				Findings []struct {
+					Path   string `json:"path"`
+					Source string `json:"source"`
+				} `json:"findings"`
+			}
+			if err := json.Unmarshal([]byte(out), &doc); err != nil {
+				t.Fatalf("stdout is not valid JSON: %v\n%s", err, out)
+			}
+			if len(doc.Findings) != 1 || doc.Findings[0].Path != tc.finding || doc.Findings[0].Source != "value_shape" {
+				t.Errorf("findings = %+v, want one value_shape %s", doc.Findings, tc.finding)
+			}
+			if strings.Contains(out, credential) {
+				t.Errorf("audit leaked the credential value:\n%s", out)
+			}
+		})
+	}
+}
+
+// m7: env_file-sourced credentials stay visible to the audit when another
+// service overrides the same variable with a benign inline value.
+func TestAuditComposeEnvFileCredentialMaskedBySidecar(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.env"),
+		[]byte("OPENROUTER_AUTH=sk-or-v1-0123456789abcdef0123456789abcdef\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(path, []byte(`
+services:
+  main:
+    env_file: ./main.env
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code, err := runRoot(t, "audit", "--json", "--offline", path)
+	if err != nil {
+		t.Fatalf("audit failed: %v\n%s", err, out)
+	}
+	if code == nil || *code != 1 {
+		t.Fatalf("exit code = %v, want 1\n%s", code, out)
+	}
+	if !strings.Contains(out, "OPENROUTER_AUTH") {
+		t.Errorf("audit did not report the masked env_file credential:\n%s", out)
+	}
+}
+
 // A compose service that parks the gateway key in env_file must be
 // audited like an inline environment key: reported and exit 1.
 func TestAuditComposeEnvFileCredentialFails(t *testing.T) {

@@ -36,7 +36,7 @@ Running evals offline is not an answer: SWE-bench-style evals must reach the inf
 
 ```bash
 # From source (Go 1.24+)
-go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.2.0
+go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.3.0
 
 # Or grab a release binary (linux/darwin × amd64/arm64, with checksums.txt)
 # https://github.com/SuperMarioYL/benchgate/releases
@@ -50,7 +50,7 @@ The repo ships two example configs: `benchgate.example.yaml` (fixture keys with 
 
 ```bash
 $ benchgate audit benchgate.example.yaml
-benchgate 0.2.0 — credential exposure ledger
+benchgate 0.3.0 — credential exposure ledger
 config: benchgate.example.yaml (job_yaml)
 network: public
 findings: 2 (reachable: 2)
@@ -86,7 +86,7 @@ Wire it into the eval pipeline (ahead of the eval job):
 ```yaml
 - name: pre-bench credential gate
   run: |
-    go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.2.0
+    go install github.com/SuperMarioYL/benchgate/cmd/benchgate@v0.3.0
     benchgate audit tasks/hello-world/task.toml
     # exit 1 → this step fails, the eval job never starts
 ```
@@ -120,11 +120,11 @@ Final stretch of the recording (with the mock injected, the eval process calling
 
 ```text
 $ benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d "{\"model\":\"deepseek-v4.1-flash\"}"'
-gate: mock gateway at http://127.0.0.1:59196/api/v1
+gate: mock gateway at http://127.0.0.1:64399/api/v1
   MODELSCOPE_SDK_TOKEN         credential_value -> mock key  (value_shape; ms-…(len=39) sha256:0b08e5ab4b6dcd18)
-  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:59196/api/v1  (references gateway host openrouter.ai)
+  OPENAI_BASE_URL              gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
   OPENROUTER_API_KEY           credential_value -> mock key  (value_shape; sk-or-v1-…(len=70) sha256:e7cceab978af41d5)
-  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:59196/api/v1  (references gateway host openrouter.ai)
+  PROVIDER_BASE_URL            gateway_url -> http://127.0.0.1:64399/api/v1  (references gateway host openrouter.ai)
 gate: re-verified — no real credential shapes and no real gateway endpoints remain in the patched config
 {"choices":[{"finish_reason":"stop","index":0,"message":{"content":"[benchgate-mock] This response came from the local mock gateway; no real provider was called.","role":"assistant"}}],"id":"chatcmpl-benchgate-mock","model":"deepseek-v4.1-flash","object":"chat.completion","usage":{"completion_tokens":0,"prompt_tokens":0,"total_tokens":0}}
 gate: eval exited with code 0; mock gateway served 1 request(s) during the eval
@@ -147,10 +147,12 @@ Every ledger entry carries metadata only: variable name, prefix class, length, a
 
 ## Capabilities and limits
 
-| Capability | v0.2 status |
+| Capability | v0.3 status |
 | --- | --- |
 | Harbor `task.toml` parsing (incl. `[agent]` phase override, legacy `allow_internet`) | Implemented |
-| Harbor job-level `config.yaml` and docker-compose parsing (env union, `env_file`, bind mounts incl. `${VAR}` sources) | Implemented |
+| Harbor job-level `config.yaml` and docker-compose parsing (per-service env occurrences, `env_file`, bind mounts incl. `${VAR}` and `${VAR:-default}` sources) | Implemented |
+| Per-service compose env scanning and rewriting; an `env_file` credential in any service triggers the pre-flight refusal | Implemented |
+| Gateway base URLs given as host-side `${VAR}` templates attributed by variable name are rewritten and re-verified | Implemented |
 | Value-shape detection: OpenRouter (`sk-or-v1-`/`sk-or-`), ModelScope (`ms-` UUID), generic `sk-`/`Bearer` | Implemented |
 | Name-based detection (`*_KEY`/`*_TOKEN`/`*SECRET` …) and mounted files (`.env`, `id_rsa`, `*.pem` …) | Implemented |
 | Reachability by network policy (public / allowlist / no-network; unattributable keys under allowlist fail closed as reachable) | Implemented |
@@ -165,8 +167,8 @@ Every ledger entry carries metadata only: variable name, prefix class, length, a
 
 Three honest caveats worth reading before you rely on it:
 
-- **The audit is a config-level assessment plus an unauthenticated reachability check — not in-container forensics.** Reachability comes from the network policy the config declares (`public` → reachable; `allowlist` → reachable iff `allowed_hosts` covers the gateway host, matched generously on purpose, over-reporting by design; `no-network` → not reachable). The probe is a single `GET {gateway}/models` with no `Authorization` header: it records whether the endpoint is alive and the status code — the audited key is never used, and a transport failure is logged as inconclusive without flipping the verdict. v0.2 still does not `docker exec` into containers.
-- **The mock binds to loopback by default; `--container-reachable` makes it container-reachable automatically.** The default path is still the config-level guarantee: after re-verification the patched config contains no real key and no real gateway URL, so an eval started from it can only be handed the mock address, and loopback is enough when the eval shares the host with the mock. When the model runs in its own Docker container network, add `--container-reachable`: the mock binds all interfaces and the base URL written into the config uses a container-reachable host-gateway address (`host.docker.internal` on Docker Desktop, the first non-loopback IPv4 on Linux); combining it with `--listen 127.0.0.1:0` is rejected. Linux containers must still resolve `host.docker.internal`; rewriting `extra_hosts` automatically is planned for v0.3.
+- **The audit is a config-level assessment plus an unauthenticated reachability check — not in-container forensics.** Reachability comes from the network policy the config declares (`public` → reachable; `allowlist` → reachable iff `allowed_hosts` covers the gateway host, matched generously on purpose, over-reporting by design; `no-network` → not reachable). The probe is a single `GET {gateway}/models` with no `Authorization` header: it records whether the endpoint is alive and the status code — the audited key is never used, and a transport failure is logged as inconclusive without flipping the verdict. v0.3 still does not `docker exec` into containers.
+- **The mock binds to loopback by default; `--container-reachable` makes it container-reachable automatically.** The default path is still the config-level guarantee: after re-verification the patched config contains no real key and no real gateway URL, so an eval started from it can only be handed the mock address, and loopback is enough when the eval shares the host with the mock. When the model runs in its own Docker container network, add `--container-reachable`: the mock binds all interfaces and the base URL written into the config uses a container-reachable host-gateway address (`host.docker.internal` on Docker Desktop, the first non-loopback IPv4 on Linux); combining it with `--listen 127.0.0.1:0` is rejected. Linux containers must still resolve `host.docker.internal`; rewriting `extra_hosts` automatically is not yet implemented.
 - **`gate` only replaces credentials that live in the config document.** Bind-mounted credential files (`.env`, `id_rsa`, `*.pem`, …) and values injected by a compose `env_file` cannot be mocked in place: `gate` refuses before starting the mock or the eval (non-zero exit) and asks you to remove the mount or inline the key, instead of pretending the gate passed.
 
 ## How it differs
@@ -190,7 +192,7 @@ BenchGate audits the environment, not the model, and mitigates by replacement ra
 | --- | --- | --- |
 | Harbor `task.toml` | `.toml` extension | `[environment.env]` string pairs; network policy from the `[agent]` phase override, falling back to `[environment]`; legacy `allow_internet = false` means no-network |
 | Harbor job-level `config.yaml` | `.yaml`/`.yml` without a `services` key | `environment.env` and `network_mode` |
-| docker-compose | `.yaml`/`.yml` with a `services` key | Env union across services (the model container shares the compose network), bind mounts; if any service can leave the compose network, the whole sandbox is treated as public |
+| docker-compose | `.yaml`/`.yml` with a `services` key | Every env occurrence per service (including same-name overrides and `env_file` origins), bind mounts (including `${VAR}` and `${VAR:-default}`); if any service can leave the compose network, the whole sandbox is treated as public |
 
 Parsing is tolerant: unmodeled tables and fields (`[task]`, `[metadata]`, `[verifier]`, …) are ignored as-is, so Pier and similarly-shaped self-built harness configs parse too.
 
@@ -223,14 +225,14 @@ Restore in `gate` is crash-safe: the original config is backed up as `*.benchgat
 
 ## Roadmap
 
-- **v0.2.x** — more provider credential shapes (generic `sk-`/`Bearer` already covers mainstream OpenAI-compatible gateways); report format improvements.
-- **v0.3** — `benchgate-action`: reuse the whole gate as a single CI step; automatic compose `extra_hosts` rewriting so Linux containers resolve `host.docker.internal:host-gateway`.
+- **v0.3.x** — more provider credential shapes (generic `sk-`/`Bearer` already covers mainstream OpenAI-compatible gateways); report format improvements.
+- **Later** — `benchgate-action`: reuse the whole gate as a single CI step; automatic compose `extra_hosts` rewriting so Linux containers resolve `host.docker.internal:host-gateway`.
 - **hosted** — `benchgate upload` report submission, team policy profiles and drift alerts (see [Pricing](#pricing)).
 - **Upstream tracking** — if Harbor/Pier start stripping credentials by default or shipping an official mock (e.g. the direction of PR #3538), `audit` remains as a compliance verifier; the tracking log lives in [docs/evidence/repro.md](docs/evidence/repro.md).
 
 ## Pricing
 
-**Hosted team policy tier** (planned; v0.2 ships no SaaS component and uploads no data): **$99/month/organization**, early-bird **$49/month** for the first 10 teams.
+**Hosted team policy tier** (planned; v0.3 ships no SaaS component and uploads no data): **$99/month/organization**, early-bird **$49/month** for the first 10 teams.
 
 Built for CI teams that want "gate exit 0" written into their org's eval policy:
 

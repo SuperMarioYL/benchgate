@@ -300,3 +300,127 @@ func TestGateContainerReachableRejectsLoopbackListen(t *testing.T) {
 		t.Errorf("err = %v, want a container-reachable listen refusal", err)
 	}
 }
+
+// m7: gate must rewrite every inline occurrence of a credential name,
+// even when another service masks it in the compatibility map, and the
+// eval must observe the mock key at every occurrence.
+func TestGateComposeMaskedOccurrencesRewrittenAtEverySite(t *testing.T) {
+	const credential = "sk-or-v1-0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "compose.yaml")
+	body := `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "` + credential + `"
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code, err := runRoot(t, "gate", "--dry-run", path)
+	if err != nil {
+		t.Fatalf("gate dry-run failed: %v\n%s", err, out)
+	}
+	if code != nil {
+		t.Fatalf("exit hook called with %d, want clean return", *code)
+	}
+	if strings.Contains(out, "nothing to mock") {
+		t.Errorf("gate treated the masked credential as nothing to mock:\n%s", out)
+	}
+	if !strings.Contains(out, "OPENROUTER_AUTH") || !strings.Contains(out, "re-verified") {
+		t.Errorf("dry-run output missing rewrite summary:\n%s", out)
+	}
+
+	snapshot := filepath.Join(dir, "snapshot.yaml")
+	out, code, err = runRoot(t, "gate", path, "--", "sh", "-c", "cat "+path+" > "+snapshot)
+	if err != nil {
+		t.Fatalf("gate failed: %v\n%s", err, out)
+	}
+	if code != nil {
+		t.Fatalf("exit hook called with %d, want clean return", *code)
+	}
+	blob, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), credential) {
+		t.Errorf("patched config during eval still contains the real credential:\n%s", blob)
+	}
+	if got := strings.Count(string(blob), "benchgate-mock-key"); got != 2 {
+		t.Errorf("patched config has %d mock keys, want 2:\n%s", got, blob)
+	}
+}
+
+// m7: an env_file credential masked by another service's inline value
+// must still trigger the pre-flight refusal before mock or eval start.
+func TestGateRefusesMaskedEnvFileCredential(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "main env_file masked by zsidecar",
+			body: `
+services:
+  main:
+    env_file: ./main.env
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`,
+		},
+		{
+			name: "zsidecar env_file masked by main",
+			body: `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+  zsidecar:
+    env_file: ./main.env
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "main.env"),
+				[]byte("OPENROUTER_AUTH=sk-or-v1-0123456789abcdef0123456789abcdef\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "compose.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(dir, "eval-ran")
+			out, _, err := runRoot(t, "gate", path, "--", "sh", "-c", "echo ran > "+marker)
+			if err == nil {
+				t.Fatalf("gate accepted a masked env_file credential:\n%s", out)
+			}
+			if !strings.Contains(err.Error(), "env_file") {
+				t.Errorf("err = %v, want an env_file refusal", err)
+			}
+			if strings.Contains(out, "nothing to mock") {
+				t.Errorf("refusal printed the nothing-to-mock message:\n%s", out)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Error("eval ran even though the gate refused")
+			}
+			unchanged, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(unchanged) != string(original) {
+				t.Error("refused gate modified the config")
+			}
+		})
+	}
+}

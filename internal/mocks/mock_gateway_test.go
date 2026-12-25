@@ -585,6 +585,85 @@ func TestPlanRewriteIdempotentOnPatchedConfig(t *testing.T) {
 	}
 }
 
+// Every per-service compose env occurrence participates in verification:
+// a sidecar credential cannot hide behind main's placeholder in the
+// compatibility map.
+func TestVerifyPatchedScansEveryComposeOccurrence(t *testing.T) {
+	src := writeTemp(t, "docker-compose.yaml", `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "sk-or-v1-0123456789abcdef0123456789abcdef"
+`)
+	cfg, err := config.Load(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := VerifyPatched(cfg); !containsMention(problems, "OPENROUTER_AUTH") {
+		t.Errorf("VerifyPatched = %v, want a problem naming OPENROUTER_AUTH", problems)
+	}
+}
+
+// PlanRewrite and RewriteFile must cover the same variable in every
+// service: the plan carries one credential replacement and the patched
+// config contains only the mock key at every occurrence.
+func TestPlanRewriteComposeMaskedOccurrences(t *testing.T) {
+	const credential = "sk-or-v1-0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		name      string
+		mainValue string
+		masker    string
+		maskValue string
+	}{
+		{"main credential masked by zsidecar", credential, "zsidecar", "placeholder"},
+		{"zsidecar credential masked by main", "placeholder", "zsidecar", credential},
+		{"main credential masked by metrics", credential, "metrics", "placeholder"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := writeTemp(t, "docker-compose.yaml", `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "`+tc.mainValue+`"
+  `+tc.masker+`:
+    environment:
+      OPENROUTER_AUTH: "`+tc.maskValue+`"
+`)
+			cfg, err := config.Load(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacements := PlanRewrite(cfg, mockURL)
+			if len(replacements) != 1 || replacements[0].EnvVar != "OPENROUTER_AUTH" || replacements[0].Kind != ReplCredentialValue {
+				t.Fatalf("PlanRewrite = %+v, want one OPENROUTER_AUTH credential replacement", replacements)
+			}
+			dst := filepath.Join(t.TempDir(), "patched.yaml")
+			if err := RewriteFile(src, dst, replacements, mockURL); err != nil {
+				t.Fatal(err)
+			}
+			patched, err := config.Load(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(patched.EnvOccurrences) != 2 {
+				t.Fatalf("patched EnvOccurrences = %+v, want both service occurrences", patched.EnvOccurrences)
+			}
+			for _, occ := range patched.EnvOccurrences {
+				if occ.Value != MockKeyValue {
+					t.Errorf("patched occurrence = %+v, want value %q", occ, MockKeyValue)
+				}
+			}
+			if problems := VerifyPatched(patched); len(problems) != 0 {
+				t.Errorf("VerifyPatched(patched) = %v, want none", problems)
+			}
+		})
+	}
+}
+
 func containsMention(problems []string, name string) bool {
 	for _, p := range problems {
 		if strings.Contains(p, name) {

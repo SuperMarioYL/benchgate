@@ -61,21 +61,20 @@ type Replacement struct {
 // is idempotent, and a gateway-named base URL still pointing at a dead
 // loopback mock is refreshed to the current mock URL.
 func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
-	byName := map[string]report.Exposure{}
-	for _, ex := range detect.ScanEnv(cfg.Env) {
-		byName[ex.Path] = ex
-	}
+	occurrences := cfg.AllEnvOccurrences()
+	names, valuesByName := envValuesByName(occurrences)
 
-	names := make([]string, 0, len(cfg.Env))
-	for name := range cfg.Env {
-		names = append(names, name)
+	credentialByName := make(map[string]report.Exposure, len(occurrences))
+	for _, ex := range detect.ScanEnvOccurrences(occurrences) {
+		if _, ok := credentialByName[ex.Path]; !ok {
+			credentialByName[ex.Path] = ex
+		}
 	}
-	sort.Strings(names)
 
 	replacements := make([]Replacement, 0, len(names))
 	for _, name := range names {
-		value := cfg.Env[name]
-		if ex, ok := byName[name]; ok && value != MockKeyValue {
+		values := valuesByName[name]
+		if ex, ok := credentialByName[name]; ok && anyValueNotMockKey(values) {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplCredentialValue,
@@ -84,7 +83,7 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 			})
 			continue
 		}
-		if gateway := detect.GatewayForHost(value); gateway != detect.GatewayUnknown {
+		if gateway := firstGatewayForHost(values); gateway != detect.GatewayUnknown {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplGatewayURL,
@@ -93,7 +92,7 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 			})
 			continue
 		}
-		if gateway := gatewayTemplateGateway(name, value); gateway != detect.GatewayUnknown {
+		if gateway := firstGatewayTemplate(name, values); gateway != detect.GatewayUnknown {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplGatewayURL,
@@ -102,7 +101,7 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 			})
 			continue
 		}
-		if detect.GatewayForVarName(name) != detect.GatewayUnknown && isLoopbackMockURL(value) {
+		if detect.GatewayForVarName(name) != detect.GatewayUnknown && anyLoopbackMockURL(values) {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplGatewayURL,
@@ -112,6 +111,58 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 		}
 	}
 	return replacements
+}
+
+// envValuesByName groups every occurrence's values under its variable
+// name, preserving occurrence order and sorting the names for
+// deterministic planning and verification.
+func envValuesByName(occurrences []config.EnvOccurrence) ([]string, map[string][]string) {
+	byName := make(map[string][]string, len(occurrences))
+	names := make([]string, 0, len(occurrences))
+	for _, occ := range occurrences {
+		if _, seen := byName[occ.Name]; !seen {
+			names = append(names, occ.Name)
+		}
+		byName[occ.Name] = append(byName[occ.Name], occ.Value)
+	}
+	sort.Strings(names)
+	return names, byName
+}
+
+func anyValueNotMockKey(values []string) bool {
+	for _, value := range values {
+		if value != MockKeyValue {
+			return true
+		}
+	}
+	return false
+}
+
+func firstGatewayForHost(values []string) string {
+	for _, value := range values {
+		if gateway := detect.GatewayForHost(value); gateway != detect.GatewayUnknown {
+			return gateway
+		}
+	}
+	return detect.GatewayUnknown
+}
+
+func firstGatewayTemplate(name string, values []string) string {
+	for _, value := range values {
+		if gateway := gatewayTemplateGateway(name, value); gateway != detect.GatewayUnknown {
+			return gateway
+		}
+	}
+	return detect.GatewayUnknown
+}
+
+func anyLoopbackMockURL(values []string) bool {
+	for _, value := range values {
+		if isLoopbackMockURL(value) {
+			return true
+		}
+	}
+	return false
 }
 
 // gatewayTemplateGateway attributes a host-side ${...} value to a known
@@ -335,27 +386,33 @@ func marshalYAML(tree map[string]any) []byte {
 
 // VerifyPatched re-checks a loaded patched config: no value may still
 // match a real credential shape, and no value may still reference a real
-// gateway host. Returns one human-readable problem per violation (names
-// only, never values).
+// gateway host. Every per-service env occurrence is checked. Returns one
+// human-readable problem per violation (names only, never values).
 func VerifyPatched(cfg *config.SandboxConfig) []string {
 	var problems []string
-	for _, ex := range detect.ScanEnv(cfg.Env) {
-		if ex.Source == detect.SourceValueShape {
-			problems = append(problems, fmt.Sprintf("%s still matches a real credential shape (%s)", ex.Path, ex.Fingerprint))
+	occurrences := cfg.AllEnvOccurrences()
+
+	seenShape := make(map[string]bool, len(occurrences))
+	for _, ex := range detect.ScanEnvOccurrences(occurrences) {
+		if ex.Source != detect.SourceValueShape {
+			continue
 		}
+		key := ex.Path + "\x00" + ex.Fingerprint
+		if seenShape[key] {
+			continue
+		}
+		seenShape[key] = true
+		problems = append(problems, fmt.Sprintf("%s still matches a real credential shape (%s)", ex.Path, ex.Fingerprint))
 	}
-	names := make([]string, 0, len(cfg.Env))
-	for name := range cfg.Env {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+
+	names, valuesByName := envValuesByName(occurrences)
 	for _, name := range names {
-		value := cfg.Env[name]
-		if gateway := detect.GatewayForHost(value); gateway != detect.GatewayUnknown {
+		values := valuesByName[name]
+		if gateway := firstGatewayForHost(values); gateway != detect.GatewayUnknown {
 			problems = append(problems, fmt.Sprintf("%s still references the real %s gateway host %s", name, gateway, detect.GatewayHost(gateway)))
 			continue
 		}
-		if gateway := gatewayTemplateGateway(name, value); gateway != detect.GatewayUnknown {
+		if gateway := firstGatewayTemplate(name, values); gateway != detect.GatewayUnknown {
 			problems = append(problems, fmt.Sprintf("%s still references the real %s gateway through an unresolved host template", name, gateway))
 		}
 	}

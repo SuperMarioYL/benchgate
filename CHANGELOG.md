@@ -3,6 +3,42 @@
 All notable changes to BenchGate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.3.0] - 2026-12-26
+
+Compose and credential-surface hardening on top of v0.2.0.
+
+### Fixed
+
+- Compose volume specs are split with brace-aware scanning, so bind mounts whose
+  host source is `${VAR:-default}` (including defaults containing colons) are kept as
+  mounts and reach detection, the audit ledger and gate's pre-flight refusal instead
+  of being silently dropped.
+- Compose env declarations are preserved per service (service, variable, value,
+  inline vs `env_file` origin, and env_file path). Detection, rewrite and
+  re-verification scan every occurrence, so a credential in one service can no
+  longer be masked by a benign value for the same variable in another service.
+- A credential injected by `env_file` in any service triggers gate's pre-flight
+  refusal even when another service overrides the same variable inline.
+- A gateway base-URL variable given as a host-side `${VAR}` template that attributes
+  to OpenRouter or ModelScope by variable name is rewritten to the mock base URL and
+  re-verified; non-gateway templates such as `CACHE_URL` stay untouched.
+- Rewriting an already patched config is idempotent: the mock key is not treated as
+  a fresh real credential, and a gateway-named base URL pointing at a previous
+  loopback mock address is refreshed to the current mock URL.
+
+### Added
+
+- Regression tests for brace-aware compose mounts, per-service env occurrences,
+  masked inline and `env_file` fixtures across audit and gate, templated gateway
+  URLs and idempotent rewrites.
+
+### Changed
+
+- The compatibility `Env` map gives the main compose service precedence; consumers
+  keep the per-service occurrence list for scanning and rewriting.
+- Version surfaces (`VERSION`, README.md, README.en.md, web/site.json,
+  docs/demo-results.json) record v0.3.0 from a fresh real demo run.
+
 ## [0.2.0] - 2026-11-22
 
 Fix-led iteration on v0.1.0: three fail-open defects closed, plus the promised

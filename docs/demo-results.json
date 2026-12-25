@@ -1,7 +1,7 @@
 {
   "product": "benchgate",
-  "version": "0.2.0",
-  "recorded_at": "2026-11-22",
+  "version": "0.3.0",
+  "recorded_at": "2026-12-26",
   "environment": {
     "go": "1.24",
     "os": "darwin/arm64",
@@ -25,6 +25,7 @@
       "benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d \"{\\\"model\\\":\\\"deepseek-v4.1-flash\\\"}\"'"
     ],
     "results": {
+      "version": "benchgate version 0.3.0",
       "audit_dirty": {
         "findings": 2,
         "reachable": 2,
@@ -50,15 +51,79 @@
         "mock_response": "[benchgate-mock] This response came from the local mock gateway; no real provider was called.",
         "config_restored": true
       }
-    }
+    },
+    "amendment_checks": [
+      {
+        "name": "brace-aware compose bind mount",
+        "fixture": "docker-compose.yaml with main volumes ${HOME:-/root}/.env:/app/.env:ro and myvol:/data",
+        "commands": [
+          "benchgate audit --offline <compose>",
+          "benchgate gate --dry-run <compose>"
+        ],
+        "observed": {
+          "audit_findings": 1,
+          "audit_finding": "mounted_file ${HOME:-/root}/.env",
+          "audit_exit_code": 1,
+          "named_volume_mounts": 0,
+          "gate_exit_code": 1,
+          "gate_error": "gate cannot remove credentials it cannot rewrite: bind-mounted credential file ${HOME:-/root}/.env; remove the mount or inline the key, then re-run"
+        }
+      },
+      {
+        "name": "per-service compose env occurrence scan",
+        "fixture": "main OPENROUTER_AUTH=placeholder; zsidecar OPENROUTER_AUTH=sk-or-v1-0123456789abcdef0123456789abcdef",
+        "commands": [
+          "benchgate audit --offline <compose>",
+          "benchgate gate --dry-run <compose>"
+        ],
+        "observed": {
+          "audit_findings": 1,
+          "audit_path": "OPENROUTER_AUTH",
+          "audit_source": "value_shape",
+          "audit_exit_code": 1,
+          "gate_replacements": 1,
+          "gate_reverify": "no real credential shapes and no real gateway endpoints remain",
+          "gate_exit_code": 0
+        }
+      },
+      {
+        "name": "masked env_file credential refusal",
+        "fixture": "main env_file ./main.env with OPENROUTER_AUTH=sk-or-v1-...; zsidecar inline OPENROUTER_AUTH=placeholder",
+        "commands": [
+          "benchgate gate --dry-run <compose>"
+        ],
+        "observed": {
+          "gate_exit_code": 1,
+          "gate_error": "gate cannot remove credentials it cannot rewrite: credential OPENROUTER_AUTH injected by env_file; remove the mount or inline the key, then re-run"
+        }
+      }
+    ]
   },
+  "steps": [
+    {
+      "command": "benchgate audit benchgate.example.yaml",
+      "output": "findings: 2 (reachable: 2)\n\nMODELSCOPE_SDK_TOKEN\n  (env, modelscope, value_shape ms-, live probe HTTP 200)\nOPENROUTER_API_KEY\n  (env, openrouter, value_shape sk-or-v1-, live probe HTTP 200)\n\nexit code: 1"
+    },
+    {
+      "command": "benchgate audit examples/clean.yaml",
+      "output": "findings: 0\n\nexit code: 0"
+    },
+    {
+      "command": "benchgate gate benchgate.example.yaml --dry-run",
+      "output": "replacements: 4\nre-verified: no real credential shapes and no real gateway endpoints remain\nconfig restored: true\n\nexit code: 0"
+    },
+    {
+      "command": "benchgate gate benchgate.example.yaml -- bash -c 'curl -s -X POST $BENCHGATE_MOCK_URL/chat/completions -d \"{\\\"model\\\":\\\"deepseek-v4.1-flash\\\"}\"'",
+      "output": "mock gateway served 1 request(s) during the eval\n\n[benchgate-mock] This response came from the local mock gateway; no real provider was called.\n\neval command exit code: 0\nconfig restored: true"
+    }
+  ],
   "limitations": [
     "The audit is config-level: reachability is derived from the declared network policy (public/allowlist/no-network) plus an unauthenticated endpoint liveness GET from the audit host. It does not docker-exec into a running container.",
     "The probe never sends the audited credential; only an unauthenticated GET /models is issued.",
-    "The gate's guarantee is config-level: the patched config carries no real key and no real gateway URL (enforced by re-verification). The mock binds loopback by default; `gate --container-reachable` binds all interfaces and writes a container-reachable host-gateway base URL (host.docker.internal on Docker Desktop, first non-loopback IPv4 on Linux). Linux containers still need host.docker.internal to resolve; automatic extra_hosts rewriting is planned for v0.3.",
+    "The gate's guarantee is config-level: the patched config carries no real key and no real gateway URL (enforced by re-verification). The mock binds loopback by default; `gate --container-reachable` binds all interfaces and writes a container-reachable host-gateway base URL (host.docker.internal on Docker Desktop, first non-loopback IPv4 on Linux). Linux containers still need host.docker.internal to resolve; automatic extra_hosts rewriting is not yet implemented.",
     "Mounted credential files and compose env_file credentials cannot be auto-mocked: gate refuses before starting the mock or the eval and requires the mount to be removed or the key inlined.",
     "Built-in gateway endpoints cover OpenRouter and ModelScope; other providers fall back to generic sk-/Bearer and name-based detection with gateway=unknown and no live probe. Under allowlist, an unattributable gateway is treated as reachable (fail closed).",
     "The CI exit code is binary: any finding exits 1, including findings judged not reachable; per-finding reachable verdicts live in the report.",
-    "compose env_file entries are read relative to the compose file; the env union includes them, and a declared but unreadable env_file is a hard error."
+    "compose env_file entries are read relative to the compose file. Compose env declarations are kept per service and every occurrence is scanned and rewritten, so a benign value in one service cannot mask a credential in another; a declared but unreadable env_file is a hard error."
   ]
 }

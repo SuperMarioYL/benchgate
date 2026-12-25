@@ -57,7 +57,7 @@ func runAudit(cmd *cobra.Command, path string, opts auditOptions) error {
 		return err
 	}
 
-	exposures := detect.ScanEnv(cfg.Env)
+	exposures := detect.ScanEnvOccurrences(cfg.AllEnvOccurrences())
 	exposures = append(exposures, detect.ScanMounts(cfg.Mounts)...)
 
 	prober := probe.NewProber(opts.Offline, probe.DefaultTimeout)

@@ -79,7 +79,7 @@ func runGate(cmd *cobra.Command, configPath string, evalCmd []string, opts gateO
 		return fmt.Errorf("gate cannot remove credentials it cannot rewrite: %s; remove the mount or inline the key, then re-run", strings.Join(blocked, "; "))
 	}
 
-	envExposures := detect.ScanEnv(cfg.Env)
+	envExposures := detect.ScanEnvOccurrences(cfg.AllEnvOccurrences())
 	if len(envExposures) == 0 {
 		fmt.Fprintln(out, "gate: no credential findings in the config; nothing to mock")
 		if opts.DryRun {
@@ -201,14 +201,14 @@ func unmockableSurfaces(cfg *config.SandboxConfig) []string {
 	for _, ex := range detect.ScanMounts(cfg.Mounts) {
 		blocked = append(blocked, fmt.Sprintf("bind-mounted credential file %s", ex.Path))
 	}
-	fromEnvFile := make(map[string]bool, len(cfg.EnvFileVars))
-	for _, name := range cfg.EnvFileVars {
-		fromEnvFile[name] = true
-	}
-	for _, ex := range detect.ScanEnv(cfg.Env) {
-		if fromEnvFile[ex.Path] {
-			blocked = append(blocked, fmt.Sprintf("credential %s injected by env_file", ex.Path))
+	var envFileOccurrences []config.EnvOccurrence
+	for _, occ := range cfg.AllEnvOccurrences() {
+		if occ.Origin == config.EnvOriginEnvFile {
+			envFileOccurrences = append(envFileOccurrences, occ)
 		}
+	}
+	for _, ex := range detect.ScanEnvOccurrences(envFileOccurrences) {
+		blocked = append(blocked, fmt.Sprintf("credential %s injected by env_file", ex.Path))
 	}
 	return blocked
 }
