@@ -45,12 +45,40 @@ const (
 // model/agent container (harbor.constants.MAIN_SERVICE_NAME).
 const mainServiceName = "main"
 
+// Where an env occurrence was declared.
+const (
+	// EnvOriginInline is a value written in the service's environment.
+	EnvOriginInline = "inline"
+	// EnvOriginEnvFile is a value read from a compose env_file.
+	EnvOriginEnvFile = "env_file"
+)
+
 // Mount is a host path bind-mounted into the sandbox. Named volumes carry
 // no host file surface and are not reported.
 type Mount struct {
 	HostPath      string
 	ContainerPath string
 	ReadOnly      bool
+}
+
+// EnvOccurrence is one service's declaration of an env var. Compose
+// services can declare the same name with different values; every
+// occurrence is kept so detection sees a credential even when another
+// service overrides the name, and so gate knows each site it must rewrite
+// or refuse.
+type EnvOccurrence struct {
+	// Service is the compose service name; empty for task.toml and job
+	// config.yaml, which have a single sandbox.
+	Service string
+	// Name is the env variable name.
+	Name string
+	// Value is the raw value as written in the config or env_file.
+	Value string
+	// Origin is EnvOriginInline or EnvOriginEnvFile.
+	Origin string
+	// EnvFile is the env_file path as written in the compose service,
+	// set only when Origin is EnvOriginEnvFile.
+	EnvFile string
 }
 
 // SandboxConfig is the set of model-reachable surfaces parsed from one
@@ -62,9 +90,17 @@ type SandboxConfig struct {
 	Source string
 	// Kind is one of the Kind* constants.
 	Kind string
-	// Env maps variable name to raw value for every env var the sandbox
-	// config injects.
+	// Env is the compatibility name->value union across every sandbox
+	// surface. For compose configs it is lossy when services disagree:
+	// main's value wins because main is the model container, and the
+	// sidecar values remain available in EnvOccurrences. Prefer
+	// EnvOccurrences when scanning or rewriting per-service surfaces.
 	Env map[string]string
+	// EnvOccurrences preserves every env declaration in declaration
+	// order (compose env_file entries before a service's inline
+	// environment). Detection, rewrite and verification should inspect
+	// every occurrence, not only Env.
+	EnvOccurrences []EnvOccurrence
 	// NetworkMode is the normalized policy: NetworkPublic, NetworkNone or
 	// NetworkAllowlist. Defaults to NetworkPublic.
 	NetworkMode string
@@ -136,12 +172,14 @@ func LoadTaskToml(path string) (*SandboxConfig, error) {
 		networkMode = "no-network"
 	}
 
+	env := normalizeEnv(file.Environment.Env)
 	return &SandboxConfig{
-		Source:       path,
-		Kind:         KindTaskToml,
-		Env:          normalizeEnv(file.Environment.Env),
-		NetworkMode:  normalizeNetworkMode(networkMode),
-		AllowedHosts: allowedHosts,
+		Source:         path,
+		Kind:           KindTaskToml,
+		Env:            env,
+		EnvOccurrences: envOccurrences(env),
+		NetworkMode:    normalizeNetworkMode(networkMode),
+		AllowedHosts:   allowedHosts,
 	}, nil
 }
 
@@ -174,12 +212,14 @@ func loadJobYAMLRaw(path string, raw []byte) (*SandboxConfig, error) {
 	if networkMode == "" && file.Environment.AllowInternet != nil && !*file.Environment.AllowInternet {
 		networkMode = "no-network"
 	}
+	env := normalizeEnv(file.Environment.Env)
 	return &SandboxConfig{
-		Source:       path,
-		Kind:         KindJobYAML,
-		Env:          normalizeEnv(file.Environment.Env),
-		NetworkMode:  normalizeNetworkMode(networkMode),
-		AllowedHosts: file.Environment.AllowedHosts,
+		Source:         path,
+		Kind:           KindJobYAML,
+		Env:            env,
+		EnvOccurrences: envOccurrences(env),
+		NetworkMode:    normalizeNetworkMode(networkMode),
+		AllowedHosts:   file.Environment.AllowedHosts,
 	}, nil
 }
 
@@ -214,7 +254,6 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 	cfg := &SandboxConfig{
 		Source:      path,
 		Kind:        KindCompose,
-		Env:         map[string]string{},
 		NetworkMode: NetworkNone,
 	}
 	anyEgress := false
@@ -223,14 +262,25 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 
 		// Compose applies env_file first, then lets the inline
 		// environment override it.
-		if err := cfg.applyEnvFiles(path, svc.EnvFile); err != nil {
+		if err := cfg.recordEnvFiles(path, name, svc.EnvFile); err != nil {
 			return nil, err
 		}
 
 		switch env := svc.Environment.(type) {
 		case map[string]any:
-			for k, v := range normalizeEnv(env) {
-				cfg.Env[k] = v
+			normalized := normalizeEnv(env)
+			keys := make([]string, 0, len(normalized))
+			for k := range normalized {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				cfg.recordEnv(EnvOccurrence{
+					Service: name,
+					Name:    k,
+					Value:   normalized[k],
+					Origin:  EnvOriginInline,
+				})
 			}
 		case []any:
 			for _, item := range env {
@@ -242,7 +292,12 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 				// surface even though the value is unknown here.
 				k, val, _ := strings.Cut(kv, "=")
 				if k != "" {
-					cfg.Env[k] = val
+					cfg.recordEnv(EnvOccurrence{
+						Service: name,
+						Name:    k,
+						Value:   val,
+						Origin:  EnvOriginInline,
+					})
 				}
 			}
 		}
@@ -258,6 +313,7 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 			anyEgress = true
 		}
 	}
+	cfg.Env = envMapFromOccurrences(cfg.EnvOccurrences)
 	// Conservative: if any service can leave the compose network, treat
 	// the whole sandbox as public.
 	if anyEgress {
@@ -266,16 +322,60 @@ func loadComposeRaw(path string, raw []byte) (*SandboxConfig, error) {
 	return cfg, nil
 }
 
-// applyEnvFiles folds the KEY=VALUE files a compose service declares into
-// the env map. Paths resolve relative to the compose file, as compose
-// does. An unreadable env_file is an error: silently skipping it would
-// hide every credential it injects.
-func (cfg *SandboxConfig) applyEnvFiles(composePath string, spec any) error {
+// recordEnv appends one env occurrence. Env is derived from the full list
+// afterwards so the compatibility map never depends on declaration order
+// alone.
+func (cfg *SandboxConfig) recordEnv(occ EnvOccurrence) {
+	cfg.EnvOccurrences = append(cfg.EnvOccurrences, occ)
+}
+
+// envOccurrences converts a single-environment loader's map into sorted
+// inline occurrences.
+func envOccurrences(env map[string]string) []EnvOccurrence {
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]EnvOccurrence, 0, len(names))
+	for _, name := range names {
+		out = append(out, EnvOccurrence{Name: name, Value: env[name], Origin: EnvOriginInline})
+	}
+	return out
+}
+
+// envMapFromOccurrences builds the compatibility name->value view.
+// Declarations are applied in order, then the main service is applied
+// last: main is the model container Harbor measures, so its value is the
+// effective one when a sidecar disagrees. The sidecar values stay in
+// EnvOccurrences.
+func envMapFromOccurrences(occurrences []EnvOccurrence) map[string]string {
+	env := make(map[string]string, len(occurrences))
+	for _, occ := range occurrences {
+		if occ.Service == mainServiceName {
+			continue
+		}
+		env[occ.Name] = occ.Value
+	}
+	for _, occ := range occurrences {
+		if occ.Service == mainServiceName {
+			env[occ.Name] = occ.Value
+		}
+	}
+	return env
+}
+
+// recordEnvFiles folds the KEY=VALUE files a compose service declares
+// into both the occurrence list and EnvFileVars. Paths resolve relative to
+// the compose file, as compose does. An unreadable env_file is an error:
+// silently skipping it would hide every credential it injects.
+func (cfg *SandboxConfig) recordEnvFiles(composePath, service string, spec any) error {
 	paths, err := envFilePaths(spec)
 	if err != nil {
 		return fmt.Errorf("compose file %s: %w", composePath, err)
 	}
-	for _, p := range paths {
+	for _, declared := range paths {
+		p := declared
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(filepath.Dir(composePath), p)
 		}
@@ -293,7 +393,13 @@ func (cfg *SandboxConfig) applyEnvFiles(composePath string, spec any) error {
 			if !ok || key == "" {
 				continue
 			}
-			cfg.Env[key] = strings.Trim(strings.TrimSpace(value), `"'`)
+			cfg.recordEnv(EnvOccurrence{
+				Service: service,
+				Name:    key,
+				Value:   strings.Trim(strings.TrimSpace(value), `"'`),
+				Origin:  EnvOriginEnvFile,
+				EnvFile: declared,
+			})
 			cfg.EnvFileVars = append(cfg.EnvFileVars, key)
 		}
 	}
@@ -418,6 +524,27 @@ func normalizeEnv(in map[string]any) map[string]string {
 	return out
 }
 
+// splitVolumeSpec splits a compose volume spec on top-level colons.
+// Colons inside ${...} interpolation (for example the :- in
+// ${HOME:-/root}) belong to the host path, not to the field separators.
+func splitVolumeSpec(spec string) []string {
+	var parts []string
+	depth, start := 0, 0
+	for i := 0; i < len(spec); i++ {
+		switch {
+		case spec[i] == '$' && i+1 < len(spec) && spec[i+1] == '{':
+			depth++
+			i++
+		case spec[i] == '}' && depth > 0:
+			depth--
+		case spec[i] == ':' && depth == 0:
+			parts = append(parts, spec[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, spec[start:])
+}
+
 // parseBindMount parses a compose volume spec into a Mount, keeping only
 // host bind mounts ("/abs", "./rel" or a host-interpolated "${VAR}/..."
 // source). Compose expands ${VAR} on the host before mounting, so the
@@ -426,7 +553,7 @@ func normalizeEnv(in map[string]any) map[string]string {
 // volumes and anonymous ("container-only") volumes carry no host file
 // surface.
 func parseBindMount(spec string) (Mount, bool) {
-	parts := strings.Split(spec, ":")
+	parts := splitVolumeSpec(spec)
 	var host, container, mode string
 	switch len(parts) {
 	case 2:

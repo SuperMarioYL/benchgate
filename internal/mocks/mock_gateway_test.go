@@ -81,6 +81,9 @@ KEEP_ME = "untouched"
 	if _, ok := patched.Env["VERIFIER_TOKEN"]; ok {
 		t.Error("rewrite touched [verifier.env]; verifier secrets are not model-reachable")
 	}
+	if problems := VerifyPatched(patched); len(problems) != 0 {
+		t.Errorf("VerifyPatched(patched) = %v, want none", problems)
+	}
 
 	// Structure beyond environment.env survives the round-trip.
 	var tree map[string]any
@@ -441,4 +444,152 @@ func TestHostGatewayHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Host-side ${VAR} templates whose variable name attributes to a gateway
+// must be rewritten to the mock URL and re-verified like literal gateway
+// URLs, even when the host variable only resolves at eval time.
+func TestPlanRewriteTemplatedGatewayURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		body    string
+		baseVar string
+	}{
+		{
+			name: "task toml",
+			file: "task.toml",
+			body: `
+[environment.env]
+OPENROUTER_API_KEY = "sk-or-v1-0123456789abcdef0123456789abcdef"
+OPENROUTER_BASE_URL = "${OPENROUTER_BASE_URL}"
+`,
+			baseVar: "OPENROUTER_BASE_URL",
+		},
+		{
+			name: "job yaml",
+			file: "config.yaml",
+			body: `
+environment:
+  env:
+    OPENROUTER_API_KEY: "sk-or-v1-0123456789abcdef0123456789abcdef"
+    OPENAI_BASE_URL: "${OPENROUTER_BASE_URL}"
+`,
+			baseVar: "OPENAI_BASE_URL",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := writeTemp(t, tc.file, tc.body)
+			cfg, err := config.Load(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// An unpatched gateway-attributed template must fail
+			// re-verification and name the variable.
+			problems := VerifyPatched(cfg)
+			if !containsMention(problems, tc.baseVar) {
+				t.Errorf("VerifyPatched(unpatched) = %v, want a problem naming %s", problems, tc.baseVar)
+			}
+
+			replacements := PlanRewrite(cfg, mockURL)
+			var sawKey, sawBase bool
+			for _, r := range replacements {
+				switch r.EnvVar {
+				case "OPENROUTER_API_KEY":
+					sawKey = true
+					if r.Kind != ReplCredentialValue {
+						t.Errorf("key kind = %q", r.Kind)
+					}
+				case tc.baseVar:
+					sawBase = true
+					if r.Kind != ReplGatewayURL || r.To != mockURL {
+						t.Errorf("%s replacement = %+v, want gateway_url -> %s", tc.baseVar, r, mockURL)
+					}
+				}
+			}
+			if !sawKey || !sawBase {
+				t.Fatalf("replacements = %+v, want credential and gateway_url for %s", replacements, tc.baseVar)
+			}
+
+			dst := filepath.Join(t.TempDir(), tc.file)
+			if err := RewriteFile(src, dst, replacements, mockURL); err != nil {
+				t.Fatal(err)
+			}
+			patched, err := config.Load(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if patched.Env[tc.baseVar] != mockURL {
+				t.Errorf("patched Env[%s] = %q, want %q", tc.baseVar, patched.Env[tc.baseVar], mockURL)
+			}
+			if strings.Contains(patched.Env[tc.baseVar], "${") {
+				t.Errorf("patched Env[%s] still contains an unresolved template: %q", tc.baseVar, patched.Env[tc.baseVar])
+			}
+			if problems := VerifyPatched(patched); len(problems) != 0 {
+				t.Errorf("VerifyPatched(patched) = %v, want none", problems)
+			}
+		})
+	}
+}
+
+// A template that attributes to no known gateway is neither rewritten nor
+// reported by re-verification.
+func TestRewriteLeavesNonGatewayTemplate(t *testing.T) {
+	src := writeTemp(t, "task.toml", `
+[environment.env]
+OPENROUTER_API_KEY = "sk-or-v1-0123456789abcdef0123456789abcdef"
+CACHE_URL = "${CACHE_URL}"
+`)
+	cfg, err := config.Load(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacements := PlanRewrite(cfg, mockURL)
+	if len(replacements) != 1 || replacements[0].EnvVar != "OPENROUTER_API_KEY" {
+		t.Fatalf("PlanRewrite = %+v, want only the credential replacement", replacements)
+	}
+	dst := filepath.Join(t.TempDir(), "patched.toml")
+	if err := RewriteFile(src, dst, replacements, mockURL); err != nil {
+		t.Fatal(err)
+	}
+	patched, err := config.Load(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patched.Env["CACHE_URL"] != "${CACHE_URL}" {
+		t.Errorf("CACHE_URL = %q, want untouched template", patched.Env["CACHE_URL"])
+	}
+	if problems := VerifyPatched(patched); len(problems) != 0 {
+		t.Errorf("VerifyPatched(patched) = %v, want none", problems)
+	}
+}
+
+// Rewriting an already patched config is idempotent: the mock key is not
+// reported as a fresh credential, and a gateway-named base URL pointing at
+// a dead previous mock address is refreshed to the current one.
+func TestPlanRewriteIdempotentOnPatchedConfig(t *testing.T) {
+	newURL := "http://127.0.0.1:55555/api/v1"
+	cfg := &config.SandboxConfig{Env: map[string]string{
+		"OPENROUTER_API_KEY":  MockKeyValue,
+		"OPENROUTER_BASE_URL": "http://127.0.0.1:39123/api/v1",
+		"CACHE_URL":           "http://127.0.0.1:39123/api/v1",
+	}}
+	replacements := PlanRewrite(cfg, newURL)
+	if len(replacements) != 1 {
+		t.Fatalf("PlanRewrite = %+v, want only the stale mock URL refresh", replacements)
+	}
+	if r := replacements[0]; r.EnvVar != "OPENROUTER_BASE_URL" || r.Kind != ReplGatewayURL || r.To != newURL {
+		t.Errorf("replacement = %+v, want OPENROUTER_BASE_URL gateway_url -> %s", r, newURL)
+	}
+}
+
+func containsMention(problems []string, name string) bool {
+	for _, p := range problems {
+		if strings.Contains(p, name) {
+			return true
+		}
+	}
+	return false
 }

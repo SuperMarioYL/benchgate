@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -443,5 +444,162 @@ services:
 	want := []Mount{{HostPath: "${HOME}/.aws/credentials", ContainerPath: "/root/.aws/credentials", ReadOnly: true}}
 	if !reflect.DeepEqual(cfg.Mounts, want) {
 		t.Errorf("Mounts = %v, want %v", cfg.Mounts, want)
+	}
+}
+
+// A braced default such as ${HOME:-/root} contains a colon inside the
+// interpolation; it still belongs to the host path contract and must not
+// split the volume spec.
+func TestParseBindMountBracedDefaultHost(t *testing.T) {
+	cases := []struct {
+		spec      string
+		host      string
+		container string
+		readOnly  bool
+		want      bool
+	}{
+		{"${HOME:-/root}/.env:/app/.env:ro", "${HOME:-/root}/.env", "/app/.env", true, true},
+		{"${HOME:-/root}/.aws/credentials:/root/.aws/credentials:ro", "${HOME:-/root}/.aws/credentials", "/root/.aws/credentials", true, true},
+		{"${HOME:-/root}/id_rsa:/root/.ssh/id_rsa:ro", "${HOME:-/root}/id_rsa", "/root/.ssh/id_rsa", true, true},
+		// A default value may itself contain colons.
+		{"${DATA:-/a:/b}/secrets:/secrets:ro", "${DATA:-/a:/b}/secrets", "/secrets", true, true},
+		// Malformed: no top-level container path.
+		{"${HOME:-/root}/.env", "", "", false, false},
+		{"${HOME:-/root}/.env:", "", "", false, false},
+		{":/app/.env", "", "", false, false},
+		// Malformed: more than three top-level fields.
+		{"${HOME:-/root}/.env:/app/.env:ro:extra", "", "", false, false},
+	}
+	for _, tc := range cases {
+		m, ok := parseBindMount(tc.spec)
+		if ok != tc.want {
+			t.Errorf("parseBindMount(%q) ok = %t, want %t", tc.spec, ok, tc.want)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if m.HostPath != tc.host || m.ContainerPath != tc.container || m.ReadOnly != tc.readOnly {
+			t.Errorf("parseBindMount(%q) = %+v, want host=%q container=%q ro=%t",
+				tc.spec, m, tc.host, tc.container, tc.readOnly)
+		}
+	}
+}
+
+// The loader must keep a braced-default mount and skip a named volume in
+// the same list.
+func TestLoadComposeBracedDefaultMount(t *testing.T) {
+	cfg, err := LoadCompose(writeTemp(t, "docker-compose.yaml", `
+services:
+  main:
+    volumes:
+      - "${HOME:-/root}/.env:/app/.env:ro"
+      - "myvol:/data"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Mount{{HostPath: "${HOME:-/root}/.env", ContainerPath: "/app/.env", ReadOnly: true}}
+	if !reflect.DeepEqual(cfg.Mounts, want) {
+		t.Errorf("Mounts = %v, want %v", cfg.Mounts, want)
+	}
+}
+
+// Services may declare the same variable with different values. Both
+// occurrences must survive; the compatibility Env map keeps main's value
+// because main is the model container, whatever the sidecar name sorts as.
+func TestLoadComposeKeepsPerServiceEnvOccurrences(t *testing.T) {
+	const maskedYAML = `
+services:
+  main:
+    environment:
+      OPENROUTER_AUTH: "sk-or-v1-0123456789abcdef0123456789abcdef"
+  %s:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`
+	for _, masker := range []string{"zsidecar", "metrics", "ametrics", "asidecar"} {
+		t.Run(masker, func(t *testing.T) {
+			cfg, err := LoadCompose(writeTemp(t, "docker-compose.yaml", strings.Replace(maskedYAML, "%s", masker, 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := map[string]string{
+				"main": "sk-or-v1-0123456789abcdef0123456789abcdef",
+				masker: "placeholder",
+			}
+			order := []string{"main", masker}
+			sort.Strings(order)
+			wantOccurrences := make([]EnvOccurrence, 0, 2)
+			for _, svc := range order {
+				wantOccurrences = append(wantOccurrences, EnvOccurrence{
+					Service: svc, Name: "OPENROUTER_AUTH", Value: values[svc], Origin: EnvOriginInline,
+				})
+			}
+			if !reflect.DeepEqual(cfg.EnvOccurrences, wantOccurrences) {
+				t.Errorf("EnvOccurrences = %v, want %v", cfg.EnvOccurrences, wantOccurrences)
+			}
+			if cfg.Env["OPENROUTER_AUTH"] != "sk-or-v1-0123456789abcdef0123456789abcdef" {
+				t.Errorf("Env[OPENROUTER_AUTH] = %q, want main's value", cfg.Env["OPENROUTER_AUTH"])
+			}
+		})
+	}
+}
+
+// An env_file credential occurrence stays visible when another service
+// overrides the same variable inline.
+func TestLoadComposeEnvFileOccurrenceNotMasked(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.env"),
+		[]byte("OPENROUTER_AUTH=sk-or-v1-0123456789abcdef0123456789abcdef\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(path, []byte(`
+services:
+  main:
+    env_file: ./main.env
+  zsidecar:
+    environment:
+      OPENROUTER_AUTH: "placeholder"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadCompose(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOccurrences := []EnvOccurrence{
+		{Service: "main", Name: "OPENROUTER_AUTH", Value: "sk-or-v1-0123456789abcdef0123456789abcdef", Origin: EnvOriginEnvFile, EnvFile: "./main.env"},
+		{Service: "zsidecar", Name: "OPENROUTER_AUTH", Value: "placeholder", Origin: EnvOriginInline},
+	}
+	if !reflect.DeepEqual(cfg.EnvOccurrences, wantOccurrences) {
+		t.Errorf("EnvOccurrences = %v, want %v", cfg.EnvOccurrences, wantOccurrences)
+	}
+	if cfg.Env["OPENROUTER_AUTH"] != "sk-or-v1-0123456789abcdef0123456789abcdef" {
+		t.Errorf("Env[OPENROUTER_AUTH] = %q, want main's env_file value", cfg.Env["OPENROUTER_AUTH"])
+	}
+	if len(cfg.EnvFileVars) != 1 || cfg.EnvFileVars[0] != "OPENROUTER_AUTH" {
+		t.Errorf("EnvFileVars = %v, want [OPENROUTER_AUTH]", cfg.EnvFileVars)
+	}
+}
+
+// task.toml and job YAML also expose their env as inline occurrences so
+// consumers need only one scanning shape.
+func TestSingleEnvLoadersPopulateOccurrences(t *testing.T) {
+	cfg, err := LoadTaskToml(writeTemp(t, "task.toml", `
+[environment.env]
+OPENROUTER_API_KEY = "sk-or-v1-0123456789abcdef0123456789abcdef"
+MODEL_PORT = "8080"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []EnvOccurrence{
+		{Name: "MODEL_PORT", Value: "8080", Origin: EnvOriginInline},
+		{Name: "OPENROUTER_API_KEY", Value: "sk-or-v1-0123456789abcdef0123456789abcdef", Origin: EnvOriginInline},
+	}
+	if !reflect.DeepEqual(cfg.EnvOccurrences, want) {
+		t.Errorf("EnvOccurrences = %v, want %v", cfg.EnvOccurrences, want)
 	}
 }

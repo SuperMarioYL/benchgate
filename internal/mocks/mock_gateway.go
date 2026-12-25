@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,7 +56,10 @@ type Replacement struct {
 
 // PlanRewrite computes the env-var replacements that gate the config:
 // every detected credential value becomes the mock key, and every value
-// referencing a real gateway host becomes the mock base URL.
+// referencing a real gateway host becomes the mock base URL. Values that
+// are already the mock key are left alone so a rerun on a patched config
+// is idempotent, and a gateway-named base URL still pointing at a dead
+// loopback mock is refreshed to the current mock URL.
 func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 	byName := map[string]report.Exposure{}
 	for _, ex := range detect.ScanEnv(cfg.Env) {
@@ -70,7 +74,8 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 
 	replacements := make([]Replacement, 0, len(names))
 	for _, name := range names {
-		if ex, ok := byName[name]; ok {
+		value := cfg.Env[name]
+		if ex, ok := byName[name]; ok && value != MockKeyValue {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplCredentialValue,
@@ -79,16 +84,92 @@ func PlanRewrite(cfg *config.SandboxConfig, mockBaseURL string) []Replacement {
 			})
 			continue
 		}
-		if gateway := detect.GatewayForHost(cfg.Env[name]); gateway != detect.GatewayUnknown {
+		if gateway := detect.GatewayForHost(value); gateway != detect.GatewayUnknown {
 			replacements = append(replacements, Replacement{
 				EnvVar: name,
 				Kind:   ReplGatewayURL,
 				From:   fmt.Sprintf("references gateway host %s", detect.GatewayHost(gateway)),
 				To:     mockBaseURL,
 			})
+			continue
+		}
+		if gateway := gatewayTemplateGateway(name, value); gateway != detect.GatewayUnknown {
+			replacements = append(replacements, Replacement{
+				EnvVar: name,
+				Kind:   ReplGatewayURL,
+				From:   fmt.Sprintf("references gateway host %s via a host template", detect.GatewayHost(gateway)),
+				To:     mockBaseURL,
+			})
+			continue
+		}
+		if detect.GatewayForVarName(name) != detect.GatewayUnknown && isLoopbackMockURL(value) {
+			replacements = append(replacements, Replacement{
+				EnvVar: name,
+				Kind:   ReplGatewayURL,
+				From:   "references a previous mock gateway URL",
+				To:     mockBaseURL,
+			})
 		}
 	}
 	return replacements
+}
+
+// gatewayTemplateGateway attributes a host-side ${...} value to a known
+// gateway when either the env variable name or a referenced template
+// variable name mentions that gateway. Literal values and non-gateway
+// templates return GatewayUnknown.
+func gatewayTemplateGateway(name, value string) string {
+	if !strings.Contains(value, "${") {
+		return detect.GatewayUnknown
+	}
+	if gateway := detect.GatewayForVarName(name); gateway != detect.GatewayUnknown {
+		return gateway
+	}
+	for _, ref := range templateVarNames(value) {
+		if gateway := detect.GatewayForVarName(ref); gateway != detect.GatewayUnknown {
+			return gateway
+		}
+	}
+	return detect.GatewayUnknown
+}
+
+// templateVarNames extracts the variable name of each ${...} interpolation
+// in value, stopping at the default/alternative operator.
+func templateVarNames(value string) []string {
+	var names []string
+	rest := value
+	for {
+		start := strings.Index(rest, "${")
+		if start < 0 {
+			break
+		}
+		rest = rest[start+2:]
+		end := strings.IndexAny(rest, "}:-?+")
+		if end < 0 {
+			break
+		}
+		if name := strings.TrimSpace(rest[:end]); name != "" {
+			names = append(names, name)
+		}
+		rest = rest[end:]
+	}
+	return names
+}
+
+// isLoopbackMockURL reports whether value is the shape a previous gate run
+// leaves behind: a loopback HTTP base URL whose path is the mock's /api/v1.
+func isLoopbackMockURL(value string) bool {
+	u, err := url.Parse(value)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	if host != "localhost" {
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return false
+		}
+	}
+	return strings.TrimSuffix(u.Path, "/") == "/api/v1"
 }
 
 // RewriteFile rewrites the credential surfaces of a config file in
@@ -269,8 +350,13 @@ func VerifyPatched(cfg *config.SandboxConfig) []string {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if gateway := detect.GatewayForHost(cfg.Env[name]); gateway != detect.GatewayUnknown {
+		value := cfg.Env[name]
+		if gateway := detect.GatewayForHost(value); gateway != detect.GatewayUnknown {
 			problems = append(problems, fmt.Sprintf("%s still references the real %s gateway host %s", name, gateway, detect.GatewayHost(gateway)))
+			continue
+		}
+		if gateway := gatewayTemplateGateway(name, value); gateway != detect.GatewayUnknown {
+			problems = append(problems, fmt.Sprintf("%s still references the real %s gateway through an unresolved host template", name, gateway))
 		}
 	}
 	return problems

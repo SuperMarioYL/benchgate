@@ -79,11 +79,13 @@ func GatewayForHost(value string) string {
 	}
 }
 
-// gatewayForVarName attributes a credential to a known gateway by the
-// variable name alone. It is the fallback for host-side templates such as
-// `${OPENROUTER_API_KEY}`, whose value is unreadable at audit time: the
-// name still tells the reachability policy which host the key is spent at.
-func gatewayForVarName(name string) string {
+// GatewayForVarName attributes a credential or endpoint to a known
+// gateway by the variable name alone. It is the fallback for host-side
+// templates such as `${OPENROUTER_API_KEY}`, whose value is unreadable at
+// audit time: the name still tells the reachability policy which host the
+// key is spent at. Rewrite and verification reuse it for templated
+// gateway base URLs.
+func GatewayForVarName(name string) string {
 	n := strings.ToLower(name)
 	switch {
 	case strings.Contains(n, "openrouter"):
@@ -172,7 +174,7 @@ func classifyEnvVar(name, value string) (report.Exposure, bool) {
 			Fingerprint: fp,
 			Surface:     report.SurfaceEnv,
 			Path:        name,
-			Gateway:     gatewayForVarName(name),
+			Gateway:     GatewayForVarName(name),
 			Resolved:    resolved,
 			Source:      SourceVarName,
 		}, true
