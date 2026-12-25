@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +32,10 @@ type gateOptions struct {
 // gate process is killed hard (SIGKILL, power loss) mid-eval, the
 // operator still has the unmodified config on disk.
 const backupSuffix = ".benchgate.bak"
+
+// signalGracePeriod is how long an eval gets to exit after the first
+// forwarded SIGINT/SIGTERM before the gate restores the config and exits.
+const signalGracePeriod = 3 * time.Second
 
 func newGateCmd() *cobra.Command {
 	var opts gateOptions
@@ -69,6 +75,22 @@ func runGate(cmd *cobra.Command, configPath string, evalCmd []string, opts gateO
 		return fmt.Errorf("gate needs the eval command after `--`, or --dry-run")
 	}
 
+	// A backup left behind by an interrupted gate run holds the real
+	// original bytes. Never treat the patched config as the original:
+	// recover from that backup first and use it as this run's copy.
+	backupPath := configPath + backupSuffix
+	var original []byte
+	recoveredFromBackup := false
+	if backupBytes, err := os.ReadFile(backupPath); err == nil {
+		if restoreErr := restoreConfig(configPath, "", backupBytes); restoreErr != nil {
+			return fmt.Errorf("recover config %s from existing backup %s: %w; backup left intact", configPath, backupPath, restoreErr)
+		}
+		original = backupBytes
+		recoveredFromBackup = true
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("existing backup %s cannot be read: %w; fix or remove it before gating", backupPath, err)
+	}
+
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -82,10 +104,21 @@ func runGate(cmd *cobra.Command, configPath string, evalCmd []string, opts gateO
 	envExposures := detect.ScanEnvOccurrences(cfg.AllEnvOccurrences())
 	if len(envExposures) == 0 {
 		fmt.Fprintln(out, "gate: no credential findings in the config; nothing to mock")
+		if recoveredFromBackup {
+			if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove recovered backup %s: %w", backupPath, err)
+			}
+		}
 		if opts.DryRun {
 			return nil
 		}
-		code, runErr := runEval(evalCmd, nil)
+		code, runErr, interrupted := runEval(evalCmd, nil)
+		if interrupted {
+			return errors.New("eval interrupted by repeated termination signal")
+		}
+		if runErr != nil {
+			return runErr
+		}
 		return finishEval(cmd, code, runErr)
 	}
 
@@ -119,46 +152,61 @@ func runGate(cmd *cobra.Command, configPath string, evalCmd []string, opts gateO
 
 	replacements := mocks.PlanRewrite(cfg, mockURL)
 
-	original, err := os.ReadFile(configPath)
-	if err != nil {
-		stop()
-		return fmt.Errorf("read config for backup: %w", err)
-	}
-	backupPath := configPath + backupSuffix
-	if err := os.WriteFile(backupPath, original, 0o644); err != nil {
-		stop()
-		return fmt.Errorf("write backup %s: %w", backupPath, err)
+	if !recoveredFromBackup {
+		original, err = os.ReadFile(configPath)
+		if err != nil {
+			stop()
+			return fmt.Errorf("read config for backup: %w", err)
+		}
+		if err := writeBackup(backupPath, original); err != nil {
+			stop()
+			return fmt.Errorf("write backup %s: %w", backupPath, err)
+		}
 	}
 
-	restored := false
-	restore := func() {
-		if restored {
-			return
+	restoreDone := false
+	var restoreErr error
+	restore := func() error {
+		if restoreDone {
+			return restoreErr
 		}
-		restored = true
-		_ = os.WriteFile(configPath, original, 0o644)
-		_ = os.Remove(backupPath)
+		restoreDone = true
+		restoreErr = restoreConfig(configPath, backupPath, original)
+		if restoreErr != nil {
+			restoreErr = fmt.Errorf("restore original config %s failed; backup kept at %s: %w", configPath, backupPath, restoreErr)
+		}
+		return restoreErr
 	}
 	// Restore on every return path; exit paths call restore explicitly
 	// first because os.Exit would skip defers.
-	defer restore()
+	defer func() { _ = restore() }()
+
+	failAfterBackup := func(primary error, restoredNote string) error {
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("%w; additionally failed to restore the original config: %w", primary, rerr)
+		}
+		if restoredNote != "" {
+			return fmt.Errorf("%w; %s", primary, restoredNote)
+		}
+		return primary
+	}
 
 	if err := mocks.RewriteFile(configPath, configPath, replacements, mockURL); err != nil {
 		stop()
-		return fmt.Errorf("rewrite config for mock gateway: %w", err)
+		return failAfterBackup(fmt.Errorf("rewrite config for mock gateway: %w", err), "original config restored")
 	}
 
 	patched, err := config.Load(configPath)
 	if err != nil {
 		stop()
-		return fmt.Errorf("re-parse patched config: %w", err)
+		return failAfterBackup(fmt.Errorf("re-parse patched config: %w", err), "original config restored")
 	}
 	if problems := mocks.VerifyPatched(patched); len(problems) > 0 {
 		for _, p := range problems {
 			fmt.Fprintf(cmd.ErrOrStderr(), "gate: re-verify failed: %s\n", p)
 		}
 		stop()
-		return fmt.Errorf("patched config still exposes real credentials; original config restored")
+		return failAfterBackup(errors.New("patched config still exposes real credentials"), "original config restored")
 	}
 
 	fmt.Fprintf(out, "gate: mock gateway at %s\n", mockURL)
@@ -168,15 +216,35 @@ func runGate(cmd *cobra.Command, configPath string, evalCmd []string, opts gateO
 	fmt.Fprintln(out, "gate: re-verified — no real credential shapes and no real gateway endpoints remain in the patched config")
 
 	if opts.DryRun {
-		fmt.Fprintln(out, "gate: dry run complete — config restored, eval not started")
 		stop()
+		if rerr := restore(); rerr != nil {
+			return rerr
+		}
+		fmt.Fprintln(out, "gate: dry run complete — config restored, eval not started")
 		return nil
 	}
 
-	code, runErr := runEval(evalCmd, []string{"BENCHGATE_MOCK_URL=" + mockURL})
+	code, runErr, interrupted := runEval(evalCmd, []string{"BENCHGATE_MOCK_URL=" + mockURL})
+	if interrupted {
+		stop()
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("eval interrupted by repeated termination signal; %w", rerr)
+		}
+		return errors.New("eval interrupted by repeated termination signal; original config restored")
+	}
+	if runErr != nil {
+		stop()
+		return failAfterBackup(runErr, "original config restored")
+	}
+
 	fmt.Fprintf(out, "gate: eval exited with code %d; mock gateway served %d request(s) during the eval\n", code, len(gw.Requests()))
-	restore() // explicit: exitFunc below skips defers
 	stop()
+	if rerr := restore(); rerr != nil {
+		if code != 0 {
+			return fmt.Errorf("eval exited with code %d; %w", code, rerr)
+		}
+		return rerr
+	}
 	return finishEval(cmd, code, runErr)
 }
 
@@ -187,6 +255,95 @@ func finishEval(cmd *cobra.Command, code int, runErr error) error {
 	}
 	if code != 0 {
 		exitFunc(code)
+	}
+	return nil
+}
+
+// writeBackup creates the crash-safety copy without ever clobbering an
+// existing backup. O_EXCL makes the existence check race-free.
+func writeBackup(path string, original []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(original); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// restoreConfig atomically writes the original bytes back to configPath
+// and verifies them on disk. Only after that succeeds is backupPath
+// removed; a failed restore leaves the backup in place. An empty
+// backupPath means the caller keeps the backup (recovery from an
+// existing crash backup).
+func restoreConfig(configPath, backupPath string, original []byte) error {
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(configPath); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("config path %s is a directory", configPath)
+		}
+		if info.Mode().Perm()&0o222 == 0 {
+			return fmt.Errorf("config path %s is not writable (mode %#o)", configPath, info.Mode().Perm())
+		}
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat config %s: %w", configPath, err)
+	}
+
+	dir := filepath.Dir(configPath)
+	tmp, err := os.CreateTemp(dir, ".benchgate-restore-*")
+	if err != nil {
+		return fmt.Errorf("create temp restore file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(original); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp restore file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp restore file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp restore file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return fmt.Errorf("chmod temp restore file: %w", err)
+	}
+	if err := os.Rename(tmpPath, configPath); err != nil {
+		return fmt.Errorf("replace config %s: %w", configPath, err)
+	}
+	cleanup = false
+
+	got, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("verify restored config %s: %w", configPath, err)
+	}
+	if !bytes.Equal(got, original) {
+		return fmt.Errorf("restored config %s does not match the original bytes", configPath)
+	}
+	if backupPath != "" {
+		if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("config %s restored and verified, but removing backup %s failed: %w", configPath, backupPath, err)
+		}
 	}
 	return nil
 }
@@ -215,39 +372,113 @@ func unmockableSurfaces(cfg *config.SandboxConfig) []string {
 
 // runEval execs the eval command with stdio passed through, forwarding
 // SIGINT/SIGTERM so an interrupted eval does not leave the config
-// patched behind a dead benchgate process.
-func runEval(evalCmd []string, extraEnv []string) (int, error) {
+// patched behind a dead benchgate process. The first signal is forwarded
+// to the eval process group; a second signal, or the grace period after
+// the first, kills the eval and reports interrupted so the caller can
+// restore the config and exit non-zero.
+func runEval(evalCmd []string, extraEnv []string) (int, error, bool) {
 	c := exec.Command(evalCmd[0], evalCmd[1:]...)
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
+	// Put the eval in its own process group so a forwarded signal reaches
+	// descendants too, not just the immediate child shell.
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if len(extraEnv) > 0 {
 		c.Env = append(os.Environ(), extraEnv...)
 	}
 
-	if err := c.Start(); err != nil {
-		return 0, fmt.Errorf("start eval command: %w", err)
-	}
-
-	sigs := make(chan os.Signal, 1)
+	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigs)
-	go func() {
-		if s, ok := <-sigs; ok && c.Process != nil {
-			_ = c.Process.Signal(s)
-		}
-	}()
 
-	err := c.Wait()
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		// The eval's own exit code is the gate's exit code.
-		return exitErr.ExitCode(), nil
+	if err := c.Start(); err != nil {
+		return 0, fmt.Errorf("start eval command: %w", err), false
 	}
-	if err != nil {
-		return 0, fmt.Errorf("run eval command: %w", err)
+
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- c.Wait() }()
+
+	var gotFirst bool
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	stopGrace := func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
 	}
-	return 0, nil
+
+	for {
+		select {
+		case sig := <-sigs:
+			if !gotFirst {
+				gotFirst = true
+				forwardSignal(c, sig)
+				graceTimer = time.NewTimer(signalGracePeriod)
+				graceC = graceTimer.C
+				continue
+			}
+			// Second termination signal: stop swallowing signals, stop the
+			// eval, and let the caller restore and exit non-zero.
+			signal.Stop(sigs)
+			graceC = nil
+			stopGrace()
+			killEval(c)
+			waitForChild(waitCh)
+			return 0, nil, true
+		case <-graceC:
+			graceC = nil
+			stopGrace()
+			signal.Stop(sigs)
+			killEval(c)
+			waitForChild(waitCh)
+			return 0, nil, true
+		case err := <-waitCh:
+			graceC = nil
+			stopGrace()
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				// The eval's own exit code is the gate's exit code.
+				return exitErr.ExitCode(), nil, false
+			}
+			if err != nil {
+				return 0, fmt.Errorf("run eval command: %w", err), false
+			}
+			return 0, nil, false
+		}
+	}
+}
+
+// forwardSignal delivers sig to the eval's process group, falling back to
+// the direct child if the group is gone.
+func forwardSignal(c *exec.Cmd, sig os.Signal) {
+	if c.Process == nil {
+		return
+	}
+	if s, ok := sig.(syscall.Signal); ok {
+		if err := syscall.Kill(-c.Process.Pid, s); err == nil {
+			return
+		}
+	}
+	_ = c.Process.Signal(sig)
+}
+
+// killEval force-stops the eval process group.
+func killEval(c *exec.Cmd) {
+	if c.Process == nil {
+		return
+	}
+	if err := syscall.Kill(-c.Process.Pid, syscall.SIGKILL); err != nil {
+		_ = c.Process.Kill()
+	}
+}
+
+// waitForChild waits briefly for a killed eval to be reaped.
+func waitForChild(waitCh <-chan error) {
+	select {
+	case <-waitCh:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 // containerReachableListen reports whether addr binds an interface a
