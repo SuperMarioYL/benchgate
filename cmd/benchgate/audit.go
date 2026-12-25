@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -68,20 +69,22 @@ func runAudit(cmd *cobra.Command, path string, opts auditOptions) error {
 		AllowedHosts: cfg.AllowedHosts,
 	}, exposures)
 
+	// --output is independent of the stdout format: write the file first so
+	// a write failure fails the run instead of reporting success, then
+	// render the chosen stdout format.
+	if opts.Output != "" {
+		if err := writeReportFile(cmd.ErrOrStderr(), opts.Output, rep); err != nil {
+			return err
+		}
+	}
 	out := cmd.OutOrStdout()
-	switch {
-	case opts.JSON:
+	if opts.JSON {
 		blob, err := rep.JSON()
 		if err != nil {
 			return fmt.Errorf("render report: %w", err)
 		}
 		fmt.Fprintln(out, string(blob))
-	case opts.Output != "":
-		if err := writeReportFile(opts.Output, rep); err != nil {
-			return err
-		}
-		report.RenderText(out, rep)
-	default:
+	} else {
 		report.RenderText(out, rep)
 	}
 
@@ -96,7 +99,7 @@ func runAudit(cmd *cobra.Command, path string, opts auditOptions) error {
 
 // writeReportFile writes the report to path; a .md extension renders
 // Markdown, anything else JSON.
-func writeReportFile(path string, rep *report.Report) error {
+func writeReportFile(stderr io.Writer, path string, rep *report.Report) error {
 	var blob []byte
 	var err error
 	if strings.HasSuffix(strings.ToLower(path), ".md") {
@@ -112,6 +115,6 @@ func writeReportFile(path string, rep *report.Report) error {
 	if err := os.WriteFile(path, blob, 0o644); err != nil {
 		return fmt.Errorf("write report %s: %w", path, err)
 	}
-	fmt.Fprintf(os.Stderr, "report written to %s\n", path)
+	fmt.Fprintf(stderr, "report written to %s\n", path)
 	return nil
 }

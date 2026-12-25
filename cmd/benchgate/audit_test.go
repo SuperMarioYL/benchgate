@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,6 +26,24 @@ func runRoot(t *testing.T, args ...string) (string, *int, error) {
 	root.SetArgs(args)
 	err := root.Execute()
 	return buf.String(), code, err
+}
+
+// runRootSplit is runRoot with independent stdout and stderr buffers so
+// tests can assert both streams separately.
+func runRootSplit(t *testing.T, args ...string) (string, string, *int, error) {
+	t.Helper()
+	var code *int
+	old := exitFunc
+	exitFunc = func(c int) { cc := c; code = &cc }
+	defer func() { exitFunc = old }()
+
+	var outBuf, errBuf bytes.Buffer
+	root := newRootCmd()
+	root.SetOut(&outBuf)
+	root.SetErr(&errBuf)
+	root.SetArgs(args)
+	err := root.Execute()
+	return outBuf.String(), errBuf.String(), code, err
 }
 
 const dirtyTaskTOML = `
@@ -138,6 +157,92 @@ func TestAuditOutputFile(t *testing.T) {
 	}
 	if !strings.Contains(string(blob), "# BenchGate exposure ledger") {
 		t.Errorf("markdown report missing header:\n%s", blob)
+	}
+}
+
+// m8: --json and --output compose. The file is written regardless of the
+// stdout format, carries the same JSON printed to stdout, and findings
+// still exit 1 with the written path reported on stderr.
+func TestAuditJSONAndOutputWritesFile(t *testing.T) {
+	path := writeDirtyConfig(t)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	stdout, stderr, code, err := runRootSplit(t, "audit", "--offline", "--json", "--output", reportPath, path)
+	if err != nil {
+		t.Fatalf("audit failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if code == nil || *code != 1 {
+		t.Fatalf("exit code = %v, want 1", code)
+	}
+	if !strings.Contains(stderr, "report written to "+reportPath) {
+		t.Errorf("stderr missing the written path %q:\n%s", reportPath, stderr)
+	}
+	fileBlob, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("--output did not write %s: %v", reportPath, err)
+	}
+	var fileDoc, stdoutDoc map[string]any
+	if err := json.Unmarshal(fileBlob, &fileDoc); err != nil {
+		t.Fatalf("report file is not valid JSON: %v\n%s", err, fileBlob)
+	}
+	if err := json.Unmarshal([]byte(stdout), &stdoutDoc); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, stdout)
+	}
+	if !reflect.DeepEqual(fileDoc, stdoutDoc) {
+		t.Errorf("report file and stdout JSON differ:\nfile:\n%s\nstdout:\n%s", fileBlob, stdout)
+	}
+}
+
+// m8: the same combined invocation on a clean config exits 0 and still
+// writes the JSON report file.
+func TestAuditJSONAndOutputCleanWritesFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clean.yaml")
+	if err := os.WriteFile(path, []byte(`
+environment:
+  network_mode: public
+  env:
+    OPENAI_BASE_URL: "https://openrouter.ai/api/v1"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	stdout, stderr, code, err := runRootSplit(t, "audit", "--offline", "--json", "--output", reportPath, path)
+	if err != nil {
+		t.Fatalf("audit failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if code != nil {
+		t.Errorf("exit hook called with %d, want clean return", *code)
+	}
+	fileBlob, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("--output did not write %s: %v", reportPath, err)
+	}
+	var doc struct {
+		Summary struct {
+			Total int `json:"total"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(fileBlob, &doc); err != nil {
+		t.Fatalf("report file is not valid JSON: %v\n%s", err, fileBlob)
+	}
+	if doc.Summary.Total != 0 {
+		t.Errorf("report summary.total = %d, want 0", doc.Summary.Total)
+	}
+}
+
+// m8: a write failure on the requested output path fails the run with an
+// error naming the path instead of reporting success.
+func TestAuditOutputWriteFailureReturnsError(t *testing.T) {
+	path := writeDirtyConfig(t)
+	dirPath := t.TempDir()
+	stdout, stderr, _, err := runRootSplit(t, "audit", "--offline", "--output", dirPath, path)
+	if err == nil {
+		t.Fatalf("want error when --output names a directory, got none\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if !strings.Contains(err.Error(), dirPath) {
+		t.Errorf("error %q does not name the output path %q", err, dirPath)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Errorf("audit printed a report after a failed --output write:\n%s", stdout)
 	}
 }
 
